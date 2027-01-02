@@ -11,10 +11,12 @@ pub struct DestroyError {
 
 /// Destroy refuses resources that are not in state or lack matching ownership tags.
 pub fn destroy(app: str, stage: str, state: Vec<stratus.state.ResourceRow>) -> () needs { stratus.provider.Provider, sql.Db } fails { DestroyError, stratus.provider.ProviderError } {
-    let i = state.len()
+    // Delete CloudFront distributions before the origin access controls they use.
+    let ordered = distribution_first(state)
+    let i = ordered.len()
     while i > 0 {
         i -= 1
-        let row = state[i].clone()
+        let row = ordered[i].clone()
         if !owned(row, app, stage) {
             fail DestroyError { message: "refusing to destroy untagged or foreign resource ${row.addr}" }
         }
@@ -49,4 +51,32 @@ priv fn destroy_parse_attrs(text: str) -> std.json.Value {
 priv fn destroy_last_seg(addr: str) -> str {
     let parts = addr.split(".")
     if parts.len() == 0 { addr.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// Order rows so that, when deleted back to front, distributions go before
+/// origin access controls: move OAC rows ahead of distribution rows.
+priv fn distribution_first(state: Vec<stratus.state.ResourceRow>) -> Vec<stratus.state.ResourceRow> {
+    let out: Vec<stratus.state.ResourceRow> = []
+    for row in state {
+        if row.type_name != "aws.cloudfront.origin_access_control" { out.push(row.clone()) }
+    }
+    let result: Vec<stratus.state.ResourceRow> = []
+    let inserted = false
+    for row in out {
+        if row.type_name == "aws.cloudfront.distribution" && !inserted {
+            // Placed before the distribution, so reverse-order deletion reaches
+            // the distribution first and the OAC afterwards.
+            for oac in state {
+                if oac.type_name == "aws.cloudfront.origin_access_control" { result.push(oac.clone()) }
+            }
+            inserted = true
+        }
+        result.push(row.clone())
+    }
+    if !inserted {
+        for oac in state {
+            if oac.type_name == "aws.cloudfront.origin_access_control" { result.push(oac.clone()) }
+        }
+    }
+    result
 }

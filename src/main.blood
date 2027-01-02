@@ -84,8 +84,16 @@ priv fn run_deploy(json: bool, config_path: str, rollback: bool, dry_run: bool, 
     let planned = plan_now(config_path, false, cloud)
     let Option.Some(triple) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
     let plan = triple.1
-    let applied: Option<()> = try stratus.engine.apply(plan.clone(), triple.2, rollback)
-    if applied is .None { return fail_cmd(json, stratus.cli.ROLLBACK_OK, "apply failed") }
+    match (try stratus.engine.apply(plan.clone(), triple.2, rollback)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            let message = match err {
+                .Provider { message, .. } => message.clone(),
+                .State { message } => message.clone(),
+            }
+            return fail_cmd(json, stratus.cli.ROLLBACK_OK, "apply failed: $message")
+        },
+    }
     if json { write_encoded(plan) } else {
         try {
             stratus.cli.write_stdout("Deployed\n")?
@@ -113,8 +121,11 @@ priv fn run_destroy(json: bool, config_path: str, yes: bool) -> u8 needs { std.s
     let _: Option<()> = try stratus.provider.install_memory()
     let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
     let Option.Some(rows) = rows_opt else { return fail_cmd(json, stratus.cli.GENERIC, "could not read state") }
-    let destroyed: Option<()> = try stratus.engine.destroy(cfg.app.name, cfg.app.stage, rows)
-    if destroyed is .None { return fail_cmd(json, stratus.cli.GENERIC, "destroy failed") }
+    let destroyed = stratus.engine.destroy(cfg.app.name, cfg.app.stage, rows) catch {
+        stratus.engine.DestroyError { message } => return fail_cmd(json, stratus.cli.GENERIC, "destroy failed: $message"),
+        stratus.provider.ProviderError { message, .. } => return fail_cmd(json, stratus.cli.CLOUD, "destroy failed: $message"),
+    }
+    let _ = destroyed
     if json {
         let obj = std.json.object()
         obj.push("ok", .Bool { value: true })
@@ -240,6 +251,9 @@ priv fn plan_now(config_path: str, refresh: bool, cloud: Option<stratus.cli.Clou
         .None => cfg.app.default_cloud,
     }
     let desired = if target is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
+    // State belongs to one app, stage and cloud. Refuse to plan against another
+    // identity, which would schedule the other cloud's resources for deletion.
+    if state_identity_mismatch(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target)) { return .None }
     let _: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target), "local")
     let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
     let Option.Some(rows) = rows_opt else { return .None }
@@ -366,4 +380,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     }
+}
+
+/// True when `.stratus` state exists and was written for a different app, stage, or cloud.
+priv fn state_identity_mismatch(app: str, stage: str, cloud: str) -> bool needs { sql.Db } {
+    let migrated: Option<u64> = try stratus.state.migrate()
+    if migrated is .None { return false }
+    let version: Option<Option<str>> = try stratus.state.meta_get("schema_version")
+    match version {
+        .Some(.Some(_)) => (),
+        _ => return false,
+    }
+    for (key, want) in [("app", app.clone()), ("stage", stage.clone()), ("cloud", cloud.clone())] {
+        let got: Option<Option<str>> = try stratus.state.meta_get(key)
+        match got {
+            .Some(.Some(v)) => if v != want { return true },
+            _ => (),
+        }
+    }
+    false
 }

@@ -6,6 +6,7 @@ pub fn aws(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { s
     if kind is .Function { aws_function(cfg) } else { aws_static(cfg) }
 }
 
+
 priv fn aws_static(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { std.sys.Fs } {
     let bucket = bucket_name(cfg)
     let aws_region = cfg.aws.r#region.clone()
@@ -17,23 +18,25 @@ priv fn aws_static(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> n
     let dir = (cfg.build.output ?? "dist").clone()
     [
         desired(site.clone(), bucket_inputs(cfg, bucket.clone(), aws_region.clone(), false), []),
-        desired(objects.clone(), object_inputs(bucket.clone(), aws_region.clone(), dir), [site.clone()]),
-        desired(oac.clone(), stratus.provider.aws.obj([("name", "${cfg.app.name}-${cfg.app.stage}-oac")]), [site.clone()]),
+        desired(objects.clone(), object_inputs(bucket.clone(), aws_region.clone(), dir, cfg.app.name.clone(), cfg.app.stage.clone()), [site.clone()]),
+        desired(oac.clone(), stratus.provider.aws.obj([("name", "${cfg.app.name}-${cfg.app.stage}-oac"), ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone())]), [site.clone()]),
         desired(dist.clone(), stratus.provider.aws.obj([
             ("bucket", bucket.clone()),
             ("oac_id", "${cfg.app.name}-${cfg.app.stage}-oac"),
             ("caller", "${cfg.app.name}-${cfg.app.stage}"),
             ("region", aws_region.clone()),
+            ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone()),
         ]), [oac.clone(), objects.clone()]),
         desired(policy, stratus.provider.aws.obj([
             ("bucket", bucket.clone()),
             ("region", aws_region.clone()),
             ("policy", site_policy(bucket)),
+            ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone()),
         ]), [dist.clone()]),
     ]
 }
 
-priv fn aws_function(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> {
+priv fn aws_function(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { std.sys.Fs } {
     let aws_region = cfg.aws.r#region.clone()
     let role_name = "${cfg.app.name}-${cfg.app.stage}-lambda"
     let fn_name = "${cfg.app.name}-${cfg.app.stage}"
@@ -43,26 +46,35 @@ priv fn aws_function(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired>
     let url = addr("aws", "aws.lambda.function_url", "app")
     let logs = addr("aws", "aws.cloudwatch.log_group", "app")
     let handler = (cfg.function.handler ?? "index.handler").clone()
+    let entry = (cfg.function.entry ?? "index.js").clone()
     [
         desired(role.clone(), stratus.provider.aws.obj([
             ("role", role_name.clone()),
             ("trust", lambda_trust()),
             ("app", cfg.app.name.clone()),
             ("stage", cfg.app.stage.clone()),
+            ("stratus:managed-by", "stratus"),
+            ("stratus:app", cfg.app.name.clone()),
+            ("stratus:stage", cfg.app.stage.clone()),
         ]), []),
         desired(policy.clone(), stratus.provider.aws.obj([
             ("role", role_name.clone()),
             ("policy", logs_policy()),
+            ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone()),
         ]), [role.clone()]),
         desired(func.clone(), stratus.provider.aws.obj([
             ("name", fn_name.clone()),
             ("region", aws_region.clone()),
             ("handler", handler),
+            // Placeholder account; the provider replaces it with the caller's account id.
             ("role_arn", "arn:aws:iam::000000000000:role/$role_name"),
-            ("zip_base64", "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="),
+            ("entry", entry.clone()),
+            ("zip_base64", entry_zip_base64(entry)),
+            ("content_sha256", entry_hash(entry)),
+            ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone()),
         ]), [policy.clone()]),
-        desired(url, stratus.provider.aws.obj([("name", fn_name.clone()), ("region", aws_region.clone())]), [func.clone()]),
-        desired(logs, stratus.provider.aws.obj([("name", "/aws/lambda/$fn_name"), ("region", aws_region.clone())]), [func.clone()]),
+        desired(url, stratus.provider.aws.obj([("name", fn_name.clone()), ("region", aws_region.clone()), ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone())]), [func.clone()]),
+        desired(logs, stratus.provider.aws.obj([("name", "/aws/lambda/$fn_name"), ("region", aws_region.clone()), ("stratus:managed-by", "stratus"), ("stratus:app", cfg.app.name.clone()), ("stratus:stage", cfg.app.stage.clone())]), [func.clone()]),
     ]
 }
 
@@ -77,11 +89,79 @@ priv fn bucket_inputs(cfg: stratus.model.Config, bucket: str, aws_region: str, v
     b.push("app", .Str { value: cfg.app.name.clone() })
     b.push("stage", .Str { value: cfg.app.stage.clone() })
     b.push("versioning", .Bool { value: versioning })
+    b.push("stratus:managed-by", .Str { value: "stratus" })
+    b.push("stratus:app", .Str { value: cfg.app.name.clone() })
+    b.push("stratus:stage", .Str { value: cfg.app.stage.clone() })
     b.finish()
 }
 
-priv fn object_inputs(bucket: str, aws_region: str, dir: str) -> std.json.Value {
-    stratus.provider.aws.obj([("bucket", bucket.clone()), ("region", aws_region.clone()), ("dir", dir.clone())])
+priv fn object_inputs(bucket: str, aws_region: str, dir: str, app: str, stage: str) -> std.json.Value needs { std.sys.Fs } {
+    // Content hash so edited or removed files show up as an update.
+    stratus.provider.aws.obj([("bucket", bucket.clone()), ("region", aws_region.clone()), ("dir", dir.clone()), ("content_sha256", aws_dir_hash(dir)), ("stratus:managed-by", "stratus"), ("stratus:app", app.clone()), ("stratus:stage", stage.clone())])
+}
+
+priv fn aws_dir_hash(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let files = aws_list_files(dir)
+    let sorted = files
+    sorted.sort()
+    let acc = std.bytes.Bytes.new()
+    for f in sorted {
+        let bytes: Option<[u8]> = try std.sys.Fs.read(f)
+        let Option.Some(b) = bytes else { continue }
+        let rel = if f.starts_with(dir) && f.len() > dir.len() + 1 { f[dir.len() + 1..f.len()].clone() } else { f.clone() }
+        acc.push_bytes(std.bytes.of_str("$rel\0${std.enc.hex_32(std.crypto.sha256(b))}\n"))
+    }
+    std.enc.hex_32(std.crypto.sha256(acc.into_vec()))
+}
+
+priv fn aws_list_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let Option.Some(list) = entries else { return out }
+    for e in list {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        if e.kind is .File { out.push(path) }
+        else if e.kind is .Dir {
+            let nested = aws_list_files(path)
+            for n in nested { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+/// Zip of the function entry file, stored (no compression), base64 encoded for Lambda.
+priv fn entry_zip_base64(entry: str) -> str needs { std.sys.Fs } {
+    if entry.is_empty() { return "" }
+    let bytes: Option<[u8]> = try std.sys.Fs.read(entry)
+    let Option.Some(b) = bytes else { return "" }
+    let archive = zip.Archive.new()
+    let put: Option<()> = try archive.put(entry_basename(entry), b, .Stored)
+    if put is .None { return "" }
+    b64(archive.to_bytes())
+}
+
+priv fn entry_basename(entry: str) -> str {
+    let parts = entry.split("/")
+    if parts.len() == 0 { entry.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    let n = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    let out = std.bytes.Bytes.new()
+    out.resize(n, 0)
+    let raw = out.into_buf()
+    let written = std.enc.base64_encode_into(bytes, .Standard, mut std.buf.view_of_mut(mut raw))
+    let view = std.buf.view_of(raw)
+    std.text.from_utf8_lossy(view[0..written])
+}
+
+priv fn entry_hash(entry: str) -> str needs { std.sys.Fs } {
+    if entry.is_empty() { return "" }
+    let bytes: Option<[u8]> = try std.sys.Fs.read(entry)
+    let Option.Some(b) = bytes else { return "" }
+    std.enc.hex_32(std.crypto.sha256(b))
 }
 
 priv fn site_policy(bucket: str) -> str {

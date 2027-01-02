@@ -3,6 +3,8 @@ namespace stratus.provider.aws
 pub struct Reply {
     pub status: u16,
     pub body: str,
+    /// ETag response header, needed for CloudFront updates and deletes.
+    pub etag: str = "",
 }
 
 /// Sign and send one AWS request. `service` is the SigV4 service name.
@@ -41,7 +43,9 @@ pub fn call_with(
     for h in extra { headers.push((h.0.clone(), h.1.clone())) }
     let signed = s3.sigv4.sign(
         loaded.credentials,
-        s3.sigv4.Scope { region_name: loaded.r#region.clone(), service_name: service.clone() },
+        // Sign for the region of the endpoint being called (the caller passes it), not
+        // AWS_REGION: CloudFront and IAM are global and only accept us-east-1 signatures.
+        s3.sigv4.Scope { region_name: fallback_region.clone(), service_name: service.clone() },
         s3.sigv4.SignInput {
             method: method.clone(),
             path: path.clone(),
@@ -54,7 +58,9 @@ pub fn call_with(
     ) catch { e => fail stratus.provider.ProviderError { kind: .Invalid, message: e.message.clone() } }
 
     let req = request_for(method, url, body)
-    let req = add_header(req, "host", host)?
+    // Blood's HTTP client writes the Host header itself and rejects a caller-supplied one
+    // ("bad url"), so `host` is only part of the SigV4 signed headers above.
+    let _ = host
     let req = add_extra(req, extra)?
     let req = add_header(req, "x-amz-date", signed.amz_date)?
     let req = add_header(req, "x-amz-content-sha256", signed.content_sha256)?
@@ -63,10 +69,11 @@ pub fn call_with(
         add_header(req, "x-amz-security-token", tok.expose())?
     } else { req }
 
-    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "aws transport error" } }
+    let resp = http.Client.execute(req) catch { e => fail stratus.provider.ProviderError { kind: .Retryable, message: "aws transport error: $e" } }
     let text = resp.text() catch { e => "<unreadable body: $e>" }
     if resp.status >= 200 && resp.status <= 299 {
-        return Reply { status: resp.status, body: text }
+        let etag = resp.header("etag") ?? ""
+        return Reply { status: resp.status, body: text, etag }
     }
     fail classify(resp.status, text, resp.retry_after_secs())
 }

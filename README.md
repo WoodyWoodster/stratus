@@ -7,7 +7,7 @@ Stratus deploys apps into your own AWS or Cloudflare account. One binary, writte
 **What works today**
 
 - **Cloudflare:** a live smoke test on Jan 1, 2027 deployed a static site and a function app to Workers, served them over workers.dev, detected a content change and redeployed it, and destroyed everything it created. It also created an R2 state bucket with `state bootstrap --backend r2`. That first run found eight bugs, including `deploy` failing before any cloud call; they are fixed here. See [docs/smoke/cloudflare-2027-01-01.md](docs/smoke/cloudflare-2027-01-01.md).
-- **AWS:** implemented (S3, CloudFront, Lambda, IAM, CloudWatch) and covered by unit tests and golden plans, but **not yet tested against a real AWS account**.
+- **AWS:** a live smoke test on Jan 2, 2027 deployed a static site (S3 + CloudFront) and a function app (Lambda function URL) in us-west-2, served both over HTTPS, detected content changes and redeployed them, and destroyed everything it created. That first run found many AWS bugs, including every request failing before it was sent; they are fixed here. Not covered: binary assets, which S3 uploads can corrupt. See [docs/smoke/aws-2027-01-02.md](docs/smoke/aws-2027-01-02.md).
 - **Not done:** GCP and Azure, `logs`, and the MCP server (`logs` and `mcp` exit with "not implemented yet").
 
 Stratus signs cloud requests itself. It does not shell out to OpenTofu, Terraform, Pulumi, CloudFormation, the AWS CLI, Wrangler, or gcloud.
@@ -61,7 +61,7 @@ Every command accepts `--json`. Exit codes: 0 ok, 1 generic, 2 usage, 3 detectio
 
 ## Security
 
-Production builds use `crypto.awslc` and `tls.awslc`. Tests use unaudited layers and HTTP stubs. Cloudflare has had one live smoke test; AWS has not been tested against a real account. Blood is pre-alpha.
+Production builds use `crypto.awslc` and `tls.awslc`. Tests use unaudited layers and HTTP stubs. Cloudflare and AWS have each had one live smoke test. Blood is pre-alpha.
 
 ## License
 

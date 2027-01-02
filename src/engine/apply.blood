@@ -14,21 +14,34 @@ pub fn apply(
     desired: Vec<stratus.provider.Desired>,
     rollback: bool,
 ) -> () needs { stratus.provider.Provider, sql.Db, std.sys.Clock } fails { ApplyError } {
-    let completed: Vec<str> = []
+    // Only resources this run created are rolled back. Updated resources are
+    // restored to their prior state row and never deleted; deleted ones stay deleted.
+    let completed: Vec<DoneStep> = []
     for change in plan.changes {
         if change.action == "noop" { continue }
+        let prior = prior_row(change.addr)
         journal(change.addr, "pending")?
-        let result: Option<()> = try apply_one(change, desired)
+        let outcome = try apply_one(change, desired)
+        let result: Option<()> = match outcome {
+            .Ok(_) => .Some(()),
+            .Err(_) => .None,
+        }
+        let detail = match outcome {
+            .Ok(_) => "",
+            .Err(.Provider { message, .. }) => message.clone(),
+            .Err(.State { message }) => message.clone(),
+        }
         if result is .Some(_) {
-            journal(change.addr, "done")?
-            completed.push(change.addr.clone())
+            // A delete already removed its row; journaling "done" would recreate it empty.
+            if change.action != "delete" { journal(change.addr, "done")? }
+            completed.push(DoneStep { addr: change.addr.clone(), action: change.action.clone(), prior })
         } else {
             journal(change.addr, "failed")?
             if rollback {
                 let undone = rollback_completed(completed, desired)
-                fail ApplyError.Provider { message: "apply failed for ${change.addr}", rolled_back: undone }
+                fail ApplyError.Provider { message: "apply failed for ${change.addr}: $detail", rolled_back: undone }
             }
-            fail ApplyError.Provider { message: "apply failed for ${change.addr}", rolled_back: false }
+            fail ApplyError.Provider { message: "apply failed for ${change.addr}: $detail", rolled_back: false }
         }
     }
 }
@@ -39,8 +52,10 @@ priv fn apply_one(change: PlanChange, desired: Vec<stratus.provider.Desired>) ->
         let Option.Some(inner) = row_opt else { fail ApplyError.State { message: "state read failed" } }
         let Option.Some(row) = inner else { return }
         let observed = row_observed(row)
-        let deleted: Option<()> = try retry_delete(observed)
-        if deleted is .None { fail ApplyError.Provider { message: "delete failed for ${change.addr}", rolled_back: false } }
+        match (try retry_delete(observed)) {
+            .Ok(_) => (),
+            .Err(err) => fail ApplyError.Provider { message: "delete failed for ${change.addr}: ${err.message}", rolled_back: false },
+        }
         let gone: Option<()> = try stratus.state.delete_resource(change.addr)
         if gone is .None { fail ApplyError.State { message: "state delete failed" } }
         return
@@ -49,8 +64,11 @@ priv fn apply_one(change: PlanChange, desired: Vec<stratus.provider.Desired>) ->
         fail ApplyError.State { message: "missing desired ${change.addr}" }
     }
     if change.action == "create" || change.action == "replace" {
-        let created: Option<stratus.provider.Observed> = try retry_create(d)
-        let Option.Some(observed) = created else { fail ApplyError.Provider { message: "create failed for ${change.addr}", rolled_back: false } }
+        let created = match (try retry_create(d)) {
+            .Ok(o) => o,
+            .Err(err) => fail ApplyError.Provider { message: "create failed for ${change.addr}: ${err.message}", rolled_back: false },
+        }
+        let observed = created
         persist(d, observed, "done")?
         return
     }
@@ -58,8 +76,10 @@ priv fn apply_one(change: PlanChange, desired: Vec<stratus.provider.Desired>) ->
         let row_opt: Option<Option<stratus.state.ResourceRow>> = try stratus.state.get_resource(change.addr)
         let Option.Some(inner) = row_opt else { fail ApplyError.State { message: "state read failed" } }
         let Option.Some(row) = inner else { fail ApplyError.State { message: "update missing ${change.addr}" } }
-        let updated: Option<stratus.provider.Observed> = try retry_update(d, row_observed(row))
-        let Option.Some(observed) = updated else { fail ApplyError.Provider { message: "update failed for ${change.addr}", rolled_back: false } }
+        let observed = match (try retry_update(d, row_observed(row))) {
+            .Ok(o) => o,
+            .Err(err) => fail ApplyError.Provider { message: "update failed for ${change.addr}: ${err.message}", rolled_back: false },
+        }
         persist(d, observed, "done")?
     }
 }
@@ -116,12 +136,36 @@ priv fn backoff_ms(attempt: u64, retry_after_ms: Option<u64>) -> i64 {
     (base * (1 << shift)).to_i64()
 }
 
-priv fn rollback_completed(completed: Vec<str>, desired: Vec<stratus.provider.Desired>) -> bool needs { stratus.provider.Provider, sql.Db } {
+struct DoneStep {
+    addr: str,
+    action: str,
+    prior: Option<stratus.state.ResourceRow>,
+}
+
+priv fn prior_row(addr: str) -> Option<stratus.state.ResourceRow> needs { sql.Db } {
+    let row_res = try stratus.state.get_resource(addr)
+    match row_res {
+        .Ok(inner) => inner,
+        .Err(_) => .None,
+    }
+}
+
+priv fn rollback_completed(completed: Vec<DoneStep>, desired: Vec<stratus.provider.Desired>) -> bool needs { stratus.provider.Provider, sql.Db } {
     let ok = true
     let i = completed.len()
     while i > 0 {
         i -= 1
-        let addr = completed[i].clone()
+        let step = completed[i].clone()
+        let addr = step.addr.clone()
+        if step.action == "update" {
+            // Never delete a resource that existed before this run. Put back its prior state row.
+            if step.prior is .Some(row) {
+                let restored: Option<()> = try stratus.state.put_resource(row)
+                if restored is .None { ok = false }
+            }
+            continue
+        }
+        if step.action != "create" && step.action != "replace" { continue }
         let row_res = try stratus.state.get_resource(addr)
         if row_res is .Ok(.Some(row)) {
             // Data resources are never deleted by rollback.

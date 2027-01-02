@@ -46,3 +46,21 @@ test "cli destroy --json still requires --yes" {
         assert rows.len() == 5
     }
 }
+
+test "plan and deploy refuse state written for another cloud" {
+    provide { std.sys.Host, crypto.Unaudited, http.Client.Stub(.empty()), sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.provider.install_memory()?
+        let deploy = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--cloud", "cloudflare", "--yes"].to_vec())?
+        assert run(deploy) == stratus.cli.OK
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 2
+        // Same state dir, now targeting AWS: must refuse instead of deleting the Cloudflare resources.
+        let switch_plan = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "plan", "--cloud", "aws"].to_vec())?
+        assert run(switch_plan) != stratus.cli.OK
+        let switch_deploy = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--cloud", "aws", "--yes"].to_vec())?
+        assert run(switch_deploy) != stratus.cli.OK
+        let after = stratus.state.list_resources()?
+        assert after.len() == 2
+        for row in after { assert row.provider == "cloudflare" }
+    }
+}
