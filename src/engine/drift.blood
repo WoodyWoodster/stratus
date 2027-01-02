@@ -30,7 +30,9 @@ pub fn drift(state: Vec<stratus.state.ResourceRow>) -> DriftReport needs { strat
                 items.push(DriftItem { addr: row.addr.clone(), status: "missing" })
             },
             .Some(o) => {
-                if o.attrs.encode() != row.attrs_json {
+                // Cloudflare reads only confirm the resource exists; they cannot return the
+                // inputs Stratus applied, so existence is all drift can check there.
+                if row.provider != "cloudflare" && o.attrs.encode() != row.attrs_json {
                     drifted = true
                     items.push(DriftItem { addr: row.addr.clone(), status: "changed", fields: ["attrs"] })
                 } else {

@@ -21,6 +21,8 @@ test "worker create posts a multipart script" {
     provide { std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
         std.sys.Env.Test.set("CLOUDFLARE_API_TOKEN", "tok")
         std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/index.js", "export default { async fetch() { return new Response(\"hello from entry\") } }\n")?
         http.ClientStubCtrl.on(.Put, .Url { url: "https://api.cloudflare.com/client/v4/accounts/acct/workers/scripts/api-prod" }, 200, "{\"success\":true,\"errors\":[],\"result\":{\"id\":\"api-prod\"}}")
         let d = stratus.provider.Desired {
             addr: stratus.provider.ResourceAddr { provider: "cloudflare", type_name: "cloudflare.worker", name: "app" },

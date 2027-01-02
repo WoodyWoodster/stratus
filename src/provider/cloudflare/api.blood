@@ -10,7 +10,7 @@ pub fn call(method: str, path: str, body: str, token: str) -> Reply needs { http
     let url = "https://api.cloudflare.com/client/v4$path"
     let req = request_for(method, url, body)
     let req = req.with_bearer(token) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid cloudflare token header" } }
-    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error" } }
+    let resp = http.Client.execute(req) catch { e => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error: $e" } }
     let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable cloudflare body: $e" } }
     if resp.status == 429 || resp.status >= 500 {
         fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare ${resp.status}", retry_after_ms: retry_ms(resp.retry_after_secs()) }
