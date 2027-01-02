@@ -1,0 +1,97 @@
+namespace stratus.cli
+
+/// Target cloud chosen per deploy.
+@derive(cli.Value, std.Eq, std.Show, Copy)
+pub enum Cloud {
+    Aws,
+    Cloudflare,
+}
+
+/// `stratus state` subcommands.
+@derive(cli.Command)
+pub enum StateCmd {
+    @cli.Command(help: "Create the remote state bucket if it is missing")
+    Bootstrap {
+        @cli.Command(help: "Remote backend to create", value_name: "BACKEND")
+        backend: str,
+    },
+    @cli.Command(help: "Download remote state into the local cache")
+    Pull,
+    @cli.Command(help: "Upload local state to the remote backend")
+    Push,
+    @cli.Command(help: "Break a stale remote or local lock")
+    Unlock,
+}
+
+/// Top-level Stratus commands.
+@derive(cli.Command)
+pub enum Cmd {
+    @cli.Command(help: "Write stratus.toml and least-privilege policy files")
+    Init {
+        @cli.Command(help: "Default cloud to write into stratus.toml", value_name: "CLOUD")
+        cloud: Option<Cloud>,
+    },
+    @cli.Command(help: "Inspect the directory and print the detected app kind")
+    Detect,
+    @cli.Command(help: "Show planned changes without applying them")
+    Plan {
+        @cli.Command(help: "Target cloud", value_name: "CLOUD")
+        cloud: Option<Cloud>,
+        @cli.Command(help: "Read live cloud state before planning")
+        refresh: bool,
+        @cli.Command(help: "Write the plan JSON to this path", value_name: "PATH")
+        out: Option<str>,
+        @cli.Command(help: "Exit 4 when the plan has pending changes")
+        detailed_exitcode: bool,
+    },
+    @cli.Command(help: "Apply the plan (or a saved plan) to the target cloud")
+    Deploy {
+        @cli.Command(help: "Target cloud", value_name: "CLOUD")
+        cloud: Option<Cloud>,
+        @cli.Command(help: "Apply exactly this saved plan", value_name: "PATH")
+        plan: Option<str>,
+        @cli.Command(help: "Skip the confirmation prompt")
+        yes: bool,
+        @cli.Command(help: "Do not roll back completed steps after a failure")
+        no_rollback: bool,
+        @cli.Command(help: "Build, expand and plan; make no mutating cloud calls")
+        dry_run: bool,
+    },
+    @cli.Command(help: "Show the last applied resources for this app and stage")
+    Status,
+    @cli.Command(help: "Compare live cloud resources with state")
+    Drift,
+    @cli.Command(help: "Read recent function logs")
+    Logs {
+        @cli.Command(help: "How far back to read, for example 15m", value_name: "DURATION", default: "15m")
+        since: str,
+    },
+    @cli.Command(help: "Delete every managed resource for this app and stage")
+    Destroy {
+        @cli.Command(help: "Skip the confirmation prompt")
+        yes: bool,
+        @cli.Command(help: "Empty buckets before deleting them")
+        force: bool,
+    },
+    @cli.Command(help: "Inspect or move state")
+    State {
+        cmd: StateCmd,
+    },
+    @cli.Command(help: "Run the MCP server (stretch goal)")
+    Mcp,
+}
+
+/// Root CLI: global flags plus a subcommand.
+@derive(cli.Command)
+@cli.Command(name: "stratus", about: "Deploy apps into your own AWS or Cloudflare account", version: "0.0.0 (blood 0.0.30)")
+pub struct Cli {
+    @cli.Command(help: "Emit machine-readable JSON on stdout")
+    json: bool,
+    @cli.Command(help: "Override the stage from stratus.toml", value_name: "STAGE")
+    stage: Option<str>,
+    @cli.Command(help: "Path to stratus.toml", value_name: "PATH")
+    config: Option<str>,
+    @cli.Command(short: "v", help: "Verbose diagnostics on stderr")
+    verbose: bool,
+    cmd: Cmd,
+}

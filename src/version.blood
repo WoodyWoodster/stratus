@@ -1,0 +1,12 @@
+namespace stratus
+
+/// Stratus release version. `--version` prints this plus the pinned Blood toolchain.
+pub const VERSION: str = "0.0.0"
+
+/// Blood toolchain this binary is built against. Must match `workspace.blood`.
+pub const BLOOD_TOOLCHAIN: str = "0.0.30"
+
+/// `--version` / `-V` text: Stratus version and `blood 0.0.30`.
+pub fn version_line() -> str {
+    "$VERSION (blood $BLOOD_TOOLCHAIN)"
+}

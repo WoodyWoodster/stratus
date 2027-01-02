@@ -1,0 +1,41 @@
+namespace stratus
+
+/// Dispatch a parsed CLI invocation. Unimplemented commands fail with exit 1
+/// until later milestones fill them in. `--json` always writes one JSON document.
+pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Stdio } {
+    let name = command_name(args.cmd)
+    if args.verbose {
+        stratus.cli.write_stderr("stratus: running $name")
+    }
+    if args.json {
+        try {
+            stratus.cli.write_json(stratus.cli.not_implemented_json(name))?
+        } catch {
+            std.sys.IoError { .. } => return stratus.cli.GENERIC,
+        }
+    } else {
+        stratus.cli.write_stderr("stratus: $name is not implemented yet")
+    }
+    stratus.cli.GENERIC
+}
+
+priv fn command_name(cmd: stratus.cli.Cmd) -> str {
+    match cmd {
+        .Init { .. } => "init",
+        .Detect => "detect",
+        .Plan { .. } => "plan",
+        .Deploy { .. } => "deploy",
+        .Status => "status",
+        .Drift => "drift",
+        .Logs { .. } => "logs",
+        .Destroy { .. } => "destroy",
+        .State { .. } => "state",
+        .Mcp => "mcp",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args => run(args) }
+    }
+}

@@ -1,0 +1,13 @@
+namespace stratus.cli
+
+/// Stable process exit codes from the Stratus v0 spec.
+pub const OK: u8 = 0
+pub const GENERIC: u8 = 1
+pub const USAGE: u8 = 2
+pub const DETECT: u8 = 3
+pub const DRIFT: u8 = 4
+pub const AUTH: u8 = 5
+pub const CLOUD: u8 = 6
+pub const LOCKED: u8 = 7
+pub const ROLLBACK_OK: u8 = 8
+pub const ROLLBACK_INCOMPLETE: u8 = 9

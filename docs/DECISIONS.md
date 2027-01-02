@@ -1,0 +1,47 @@
+# Decisions and API findings
+
+Record of Blood API checks, spec "verify" items, and open-question defaults.
+
+## Toolchain
+
+- Blood **0.0.30** is the latest published GitHub release (`v0.0.30`, commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`). The spec mentioned a clone at `a9c762b`; that SHA is not the v0.0.30 tag. The pin is the release, as the spec requires.
+- `workspace.blood` uses `toolchain: "0.0.30"` (no `v`) and `members: ["."]`.
+- CI sets `BLOOD_TOOLCHAIN_AUTO=1`.
+
+## Blood APIs that differed from the spec sketch
+
+Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
+
+| Spec sketch | Actual 0.0.30 API |
+|---|---|
+| `std.cli` as a package | CLI lives in **std**: `@derive(cli.Command)`, `cli.parse`, `cli.run_as`. No `blood pkg add cli`. |
+| `std.sys.Fs.read_text` | Confirmed: `std.sys.Fs.read_text(path) -> str fails { IoError, Malformed }`. |
+| `std.sys.write_text` | Confirmed helper: `std.sys.write_text(path, text)`. |
+| `std.sys.Env.var` | Service method: `std.sys.Env.var(name) -> Option<str>`. |
+| `http.client.Host` | Current README uses `http.Client.Host` and `http.Client.Stub(.empty())` with `http.ClientStubCtrl`. |
+| `s3` package for objects | `blood pkg search s3` finds **`s3.sigv4` only**. There is no first-party `s3` object client in 0.0.30. Stratus will use its own signed REST calls. |
+| `sql.sqlite.Open(path, options)` | Confirmed in the sql.sqlite README. Tests use `sql.sqlite.Memory`. |
+| Clock | `std.sys.Clock.now() -> u64` (monotonic ns) and `wall() -> Timestamp`. There is no `now_ns` on Clock (`std.perf.now_ns` exists separately). |
+| cwd | `std.sys.cwd()` needs `std.sys.FsSys`, not `std.sys.Fs`. Prefer relative paths and `std.sys.Fs.resolve`. |
+| `--version` | `cli.run_as(name, version, body)` prints the `version` string as given. Stratus passes `"0.0.0 (blood 0.0.30)"`. |
+
+## Open questions (smallest defaults)
+
+1. **eredhq org:** not created / not used. This rewrite lands on `WoodyWoodster/stratus`.
+2. **AWS SSO / credential_process:** v0 supports static keys and session tokens from env and shared files only.
+3. **Remote state format:** JSON export at `<prefix>/<app>/<stage>/state.json`.
+4. **R2 `If-None-Match: *`:** not verified yet (needs M5). Fallback remains ETag compare-and-swap.
+5. **Cloudflare Workers static assets upload API:** not verified yet (needs M4).
+6. **Lambda function URLs:** public (`NONE` auth) by default so a function deploy yields a URL, matching static sites.
+7. **Next.js server apps:** out of scope; detection reports unsupported.
+8. **Security review owner/timing:** launch gate remains; no reviewer assigned in this rewrite.
+9. **Vendor `s3.sigv4`?** Depend on the first-party package that moves with the Blood pin. Do not vendor.
+
+## Capability split
+
+- Root package currently holds all caps so M0 can boot. Later milestones will split planner/graph into members with `caps: []` if the single-package layout cannot express that.
+- Production `main` will `provide` `crypto.awslc` and `tls.awslc`. Tests may use `crypto.Unaudited`.
+
+## License
+
+Kept the existing MIT `LICENSE`.

@@ -1,0 +1,46 @@
+namespace stratus.cli
+
+test "parses detect with global json flag" {
+    let parsed = cli.parse<Cli>(["--json", "detect"].to_vec())?
+    assert parsed.json
+    assert parsed.cmd is .Detect
+}
+
+test "parses plan cloud and refresh" {
+    let parsed = cli.parse<Cli>(["plan", "--cloud", "aws", "--refresh"].to_vec())?
+    assert parsed.cmd is .Plan { cloud: .Some(.Aws), refresh: true, .. }
+}
+
+test "parses deploy dry-run" {
+    let parsed = cli.parse<Cli>(["deploy", "--dry-run", "--yes"].to_vec())?
+    assert parsed.cmd is .Deploy { dry_run: true, yes: true, .. }
+}
+
+test "parses state unlock" {
+    let parsed = cli.parse<Cli>(["state", "unlock"].to_vec())?
+    assert parsed.cmd is .State { cmd: .Unlock }
+}
+
+test "rejects unknown flags" {
+    let failed = try cli.parse<Cli>(["--nope"].to_vec())
+    assert failed is .Err(_)
+}
+
+test "version line names Stratus and Blood 0.0.30" {
+    let line = stratus.version_line()
+    assert line.contains("0.0.0")
+    assert line.contains("blood 0.0.30")
+}
+
+test "exit codes match the spec table" {
+    assert OK == 0
+    assert GENERIC == 1
+    assert USAGE == 2
+    assert DETECT == 3
+    assert DRIFT == 4
+    assert AUTH == 5
+    assert CLOUD == 6
+    assert LOCKED == 7
+    assert ROLLBACK_OK == 8
+    assert ROLLBACK_INCOMPLETE == 9
+}

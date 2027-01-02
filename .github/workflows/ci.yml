@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            clang: clang
+          - os: macos-15
+            clang: clang
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang jq
+
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: blood check
+        run: blood check
+
+      - name: blood lint
+        run: blood lint
+
+      - name: blood test
+        run: blood test
+
+      - name: Build and check --version / --json
+        run: |
+          blood build stratus.main -o stratus
+          ./stratus --version | tee /tmp/stratus-version.txt
+          grep -q "blood 0.0.30" /tmp/stratus-version.txt
+          ./stratus --json detect > /tmp/stratus-detect.json || true
+          jq -e . /tmp/stratus-detect.json >/dev/null
+
+      - name: Refuse wrapped cloud CLIs
+        run: |
+          if grep -RInE 'OpenTofu|Terraform|Pulumi|CloudFormation|aws CLI|wrangler|gcloud' src package.blood workspace.blood; then
+            echo "found a forbidden wrapper mention in code" >&2
+            exit 1
+          fi
+          if grep -RInE 'Process\.run|std\.sys\.command\(' src | grep -Ei 'tofu|terraform|pulumi|aws|wrangler|gcloud'; then
+            echo "found a process call to a forbidden cloud CLI" >&2
+            exit 1
+          fi
