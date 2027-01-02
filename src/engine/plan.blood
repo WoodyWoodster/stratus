@@ -54,7 +54,7 @@ pub fn plan(
     let summary = PlanSummary {}
     for addr in order {
         let Option.Some(d) = plan_find_desired(desired, addr) else { fail Error { message: "missing desired $addr" } }
-        let stored = find_state(state, addr)
+        let stored = unfinished_as_absent(find_state(state, addr))
         let observed = if refresh {
             match stored {
                 .Some(row) => stratus.provider.Provider.read(d.addr, row.remote_id)?,
@@ -69,8 +69,8 @@ pub fn plan(
         let (action, reason) = match observed {
             .None => ("create", "not in state"),
             .Some(o) => {
-                if refresh && d.addr.provider == "cloudflare" {
-                    // A live Cloudflare read confirms existence only. Compare desired inputs
+                if refresh {
+                    // A live read confirms existence only. Compare desired inputs
                     // with the last-applied inputs in state instead.
                     match stored {
                         .Some(row) => {
@@ -133,4 +133,15 @@ priv fn row_to_observed(row: stratus.state.ResourceRow, addr: stratus.provider.R
     let parsed: Option<std.json.Value> = try std.json.Value.parse(row.attrs_json)
     let attrs = parsed ?? .Null
     stratus.provider.Observed { addr: addr.clone(), remote_id: row.remote_id.clone(), attrs }
+}
+
+/// A pending or failed row with no remote id is a create that never finished.
+/// Treat it as absent so the next plan retries the create instead of updating nothing.
+priv fn unfinished_as_absent(stored: Option<stratus.state.ResourceRow>) -> Option<stratus.state.ResourceRow> {
+    match stored {
+        .Some(row) => {
+            if row.remote_id.is_empty() && (row.status == "failed" || row.status == "pending") { .None } else { .Some(row.clone()) }
+        },
+        .None => .None,
+    }
 }

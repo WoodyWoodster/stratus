@@ -1,0 +1,28 @@
+namespace stratus.provider.aws
+
+/// CRC-32 (IEEE) of `data`, as the base64 big-endian value S3 wants in `x-amz-checksum-crc32`.
+/// S3 rejects PutBucketTagging without a Content-MD5 or x-amz-checksum-* header.
+pub fn crc32_base64(data: str) -> str {
+    let crc: u64 = 0xffffffff
+    let bytes: [u8] = data
+    for i in 0..bytes.len() {
+        crc = crc ^ bytes[i].to_u64()
+        for _ in 0..8 {
+            if crc & 1 == 1 { crc = (crc >> 1) ^ 0xedb88320 } else { crc = crc >> 1 }
+        }
+    }
+    crc = crc ^ 0xffffffff
+    let out: [u8; 4] = [((crc >> 24) & 0xff).to_u8(), ((crc >> 16) & 0xff).to_u8(), ((crc >> 8) & 0xff).to_u8(), (crc & 0xff).to_u8()]
+    let n = std.enc.base64_encoded_len(4, .Standard)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(n, 0)
+    let raw = buf.into_buf()
+    let written = std.enc.base64_encode_into(out, .Standard, mut std.buf.view_of_mut(mut raw))
+    let view = std.buf.view_of(raw)
+    std.text.from_utf8_lossy(view[0..written])
+}
+
+test "crc32 matches known vectors" {
+    assert crc32_base64("") == "AAAAAA=="
+    assert crc32_base64("123456789") == "y/Q5Jg=="
+}

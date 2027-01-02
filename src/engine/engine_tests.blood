@@ -136,3 +136,60 @@ test "destroy deletes tagged resources" {
         assert stratus.state.list_resources()?.len() == 0
     }
 }
+
+test "rollback after a failed later step keeps an updated resource" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let first = [desired("a", "v1")].to_vec()
+        let p1 = plan("shop", "prod", "memory", first.clone(), [], false)?
+        apply(p1, first, true)?
+        // Update a, then creating b fails: rollback must not delete a.
+        stratus.provider.set_fail_fatal("b")?
+        let rows = stratus.state.list_resources()?
+        let second = [desired("a", "v2"), desired("b", "v1")].to_vec()
+        let p2 = plan("shop", "prod", "memory", second.clone(), rows, false)?
+        let failed = try apply(p2, second, true)
+        assert failed is .Err(_)
+        let live = stratus.provider.Provider.read(addr("a"), "mem-a")?
+        assert live is .Some(_)
+        let after = stratus.state.list_resources()?
+        let kept_a = false
+        for row in after {
+            if row.addr.contains(".a") && row.remote_id == "mem-a" { kept_a = true }
+        }
+        assert kept_a
+    }
+}
+
+test "a failed create is planned as create again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        stratus.provider.set_fail_fatal("site")?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        let failed = try apply(p, nodes.clone(), true)
+        assert failed is .Err(_)
+        let rows = stratus.state.list_resources()?
+        let again = plan("shop", "prod", "memory", nodes, rows, false)?
+        assert again.changes[0].action == "create"
+    }
+}
+
+test "a planned delete leaves no blank state row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        let empty: Vec<stratus.provider.Desired> = []
+        let pd = plan("shop", "prod", "memory", empty.clone(), rows, false)?
+        assert pd.summary.delete == 1
+        apply(pd, empty, true)?
+        let after = stratus.state.list_resources()?
+        assert after.len() == 0
+    }
+}
