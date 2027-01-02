@@ -1,0 +1,3 @@
+# Exempt list trimmed to this repository only (public target).
+# Source: WoodyWoodster/ered-factory tools/lang-default/exempt.txt at c7a8b7e1643055bad0eb8f41ca6db9238dd27794
+eredhq/stratus
