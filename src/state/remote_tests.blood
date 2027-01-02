@@ -1,0 +1,30 @@
+namespace stratus.state
+
+test "remote object keys follow prefix/app/stage" {
+    assert object_key("stratus", "shop", "prod", "state.json") == "stratus/shop/prod/state.json"
+    assert r2_host("acct") == "acct.r2.cloudflarestorage.com"
+}
+
+test "snapshot JSON includes serial and resources" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_meta("shop", "prod", "aws", "lineage")?
+        let text = snapshot_json()?
+        assert text.contains("stratus.state.v1")
+        assert text.contains("serial")
+    }
+}
+
+test "push and conditional lock talk to S3" {
+    provide { crypto.Unaudited, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+        std.sys.Env.Test.set("AWS_REGION", "us-east-1")
+        http.ClientStubCtrl.on(.Put, .Any, 200, "")
+        let host = s3_host("shop-stratus-state", "us-east-1")
+        push(host, "us-east-1", "stratus/shop/prod/state.json", "{\"schema\":\"stratus.state.v1\"}")?
+        lock(host, "us-east-1", "stratus/shop/prod/lock.json", "holder-1")?
+        assert http.ClientStubCtrl.request_count() == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1].headers.get("if-none-match") is .Some("*")
+    }
+}

@@ -14,7 +14,7 @@ pub struct LockRow {
     pub expires_at: str,
 }
 
-@derive(sql.Row, std.Eq, std.Show)
+@derive(sql.Row, std.Eq, std.Show, std.Json)
 pub struct ResourceRow {
     pub addr: str,
     pub provider: str,

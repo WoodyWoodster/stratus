@@ -18,8 +18,27 @@ pub fn call(
     profile: str,
     fallback_region: str,
 ) -> Reply needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    call_with(method, url, host, path, query, body, service, encoding, profile, fallback_region, [])?
+}
+
+/// Same as `call`, plus extra headers that are included in the signature.
+pub fn call_with(
+    method: str,
+    url: str,
+    host: str,
+    path: str,
+    query: Vec<(str, str)>,
+    body: str,
+    service: str,
+    encoding: s3.sigv4.PathEncoding,
+    profile: str,
+    fallback_region: str,
+    extra: Vec<(str, str)>,
+) -> Reply needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
     let loaded = load(profile, fallback_region) catch { CredError { message } => fail stratus.provider.ProviderError { kind: .Auth, message: message.clone() } }
     let payload = s3.sigv4.hash_payload(body)
+    let headers: Vec<(str, str)> = [("host", host.clone())]
+    for h in extra { headers.push((h.0.clone(), h.1.clone())) }
     let signed = s3.sigv4.sign(
         loaded.credentials,
         s3.sigv4.Scope { region_name: loaded.r#region.clone(), service_name: service.clone() },
@@ -27,7 +46,7 @@ pub fn call(
             method: method.clone(),
             path: path.clone(),
             query: query.clone(),
-            headers: [("host", host.clone())],
+            headers: headers.clone(),
             payload,
             timestamp: std.sys.Clock.wall(),
         },
@@ -36,6 +55,7 @@ pub fn call(
 
     let req = request_for(method, url, body)
     let req = add_header(req, "host", host)?
+    let req = add_extra(req, extra)?
     let req = add_header(req, "x-amz-date", signed.amz_date)?
     let req = add_header(req, "x-amz-content-sha256", signed.content_sha256)?
     let req = add_header(req, "authorization", signed.authorization)?
@@ -58,7 +78,7 @@ pub fn classify(status: u16, body: str, retry_after: Option<u64>) -> stratus.pro
         stratus.provider.ErrorKind.Auth
     } else if status == 404 || code == "NoSuchBucket" || code == "NoSuchKey" || code == "ResourceNotFoundException" {
         stratus.provider.ErrorKind.NotFound
-    } else if status == 409 || code == "BucketAlreadyOwnedByYou" || code == "ResourceConflictException" {
+    } else if status == 409 || status == 412 || code == "BucketAlreadyOwnedByYou" || code == "ResourceConflictException" || code == "PreconditionFailed" {
         stratus.provider.ErrorKind.Conflict
     } else if status == 429 || status >= 500 || code == "Throttling" || code == "ThrottlingException" || code == "RequestLimitExceeded" || code == "SlowDown" {
         stratus.provider.ErrorKind.Retryable
@@ -82,6 +102,15 @@ priv fn request_for(method: str, url: str, body: str) -> http.ClientRequest {
     else if method == "HEAD" { http.ClientRequest.head(url) }
     else { http.ClientRequest.new(http.Method.Post, url) }
     if body.is_empty() { req } else { req.with_text_body(body.clone()) }
+}
+
+priv fn add_extra(move req: http.ClientRequest, extra: Vec<(str, str)>) -> http.ClientRequest fails { stratus.provider.ProviderError } {
+    if extra.is_empty() { return req }
+    let first = extra[0]
+    let req = add_header(req, first.0, first.1)?
+    if extra.len() == 1 { return req }
+    let second = extra[1]
+    add_header(req, second.0, second.1)?
 }
 
 priv fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { stratus.provider.ProviderError } {
