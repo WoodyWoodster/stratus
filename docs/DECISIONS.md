@@ -49,6 +49,13 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 - `s3.sigv4` accepts `service_name` other than `s3` (verified with `lambda` and `iam`) and session tokens.
 - `crypto.awslc` layers can only be provided from `main` or a test, and the provide must sit in `main` itself. Nested `provide` inside `cli.run_as` is refused.
 
+## Remote state and hardening
+
+- Remote snapshots are JSON (`stratus.state.v1`), not the SQLite file.
+- R2 uses the S3 API at `<account>.r2.cloudflarestorage.com` with signing region `auto`. Conditional writes are tested with stubs; a live R2 check was not possible without credentials.
+- `stratus init` writes least-privilege policy files and does not overwrite an existing `stratus.toml`.
+- Golden plans are produced by expansion plus `engine.plan` with empty state.
+
 ## Cloudflare provider
 
 - Auth is `CLOUDFLARE_API_TOKEN` plus the account id env named in config (default `CLOUDFLARE_ACCOUNT_ID`).

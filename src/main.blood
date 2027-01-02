@@ -7,7 +7,7 @@ pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     match args.cmd {
         .Detect => run_detect(args.json),
         .Status => run_status(args.json, args.config ?? "stratus.toml"),
-        .Init { .. } => not_ready(args.json, "init"),
+        .Init { cloud } => run_init(args.json, cloud),
         .Plan { refresh, .. } => run_plan(args.json, args.config ?? "stratus.toml", refresh),
         .Deploy { no_rollback, dry_run, .. } => run_deploy(args.json, args.config ?? "stratus.toml", !no_rollback, dry_run),
         .Drift => run_drift(args.json, args.config ?? "stratus.toml"),
@@ -15,6 +15,22 @@ pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         .Destroy { yes, .. } => run_destroy(args.json, args.config ?? "stratus.toml", yes || args.json),
         .State { cmd } => run_state(args.json, args.config ?? "stratus.toml", cmd),
         .Mcp => not_ready(args.json, "mcp"),
+    }
+}
+
+priv fn run_init(json: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let name = if cloud is .Some(.Cloudflare) { "cloudflare" } else { "aws" }
+    let wrote = try stratus.cli.write_init(name, "app")
+    if wrote is .Err(_) { return fail_cmd(json, stratus.cli.GENERIC, "could not write stratus.toml") }
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        write_json_ok(obj.finish())
+    } else {
+        try {
+            stratus.cli.write_stdout("wrote stratus.toml\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
     }
 }
 

@@ -1,0 +1,7 @@
+[app]
+name = "plain-html"
+kind = "static_site"
+stage = "prod"
+
+[build]
+output = "."

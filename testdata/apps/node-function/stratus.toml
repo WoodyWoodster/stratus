@@ -1,0 +1,9 @@
+[app]
+name = "node-function"
+kind = "function"
+stage = "prod"
+
+[function]
+entry = "index.js"
+runtime = "node"
+handler = "index.handler"
