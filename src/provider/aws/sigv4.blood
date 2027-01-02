@@ -1,0 +1,11 @@
+namespace stratus.provider.aws
+
+/// Sign with Blood's `s3.sigv4`. Production provides `crypto.awslc`; tests may use `crypto.Unaudited`.
+pub fn sign(
+    credentials: s3.sigv4.Credentials,
+    scope: s3.sigv4.Scope,
+    input: s3.sigv4.SignInput,
+    encoding: s3.sigv4.PathEncoding,
+) -> s3.sigv4.SignedHeaders needs { crypto.Crypto } fails { s3.sigv4.Error } {
+    s3.sigv4.sign(credentials, scope, input, encoding)?
+}

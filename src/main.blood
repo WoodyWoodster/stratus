@@ -195,12 +195,42 @@ priv fn fail_cmd(json: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio
     code
 }
 
+priv fn aws_sign_warmup() -> () needs { crypto.Crypto } fails { s3.sigv4.Error, crypto.Error } {
+    let creds = s3.sigv4.Credentials {
+        access_key_id: "AKIDEXAMPLE",
+        secret_access_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+    }
+    let _ = stratus.provider.aws.sign(
+        creds,
+        s3.sigv4.Scope { region_name: "us-east-1", service_name: "sts" },
+        s3.sigv4.SignInput {
+            method: "GET",
+            path: "/",
+            headers: [("host", "sts.amazonaws.com")],
+            payload: s3.sigv4.hash_payload(b""),
+            timestamp: std.time.parse_rfc3339("2015-08-30T12:36:00Z") catch { std.Malformed { .. } => fail s3.sigv4.Error { kind: .InvalidTimestamp, message: "bad warmup timestamp" } },
+        },
+        .Double,
+    )?
+    let _ = stratus.provider.aws.authorization(
+        "GET", "/", "",
+        [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+        b"",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "us-east-1",
+        "service",
+        "20150830T123600Z",
+    )?
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
         cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args =>
             try { std.sys.Fs.make_dir_all(".stratus")? } catch { std.sys.IoError { .. } => return 1 }
             try {
                 provide { sql.sqlite.Open(".stratus/state.db", .{}), stratus.provider.Provider.Memory } {
+                    let _: Option<()> = try aws_sign_warmup()
                     run(args)
                 }
             } catch {

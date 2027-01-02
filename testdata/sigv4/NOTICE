@@ -1,0 +1,8 @@
+AWS Signature Version 4 test suite fixtures.
+
+The official zip at docs.aws.amazon.com now 404s. These files are the published
+suite cases (get-vanilla, query order, header trim), Apache-2.0, copied from the
+widely mirrored aws-sig-v4-test-suite used by AWS SDK tests.
+
+Credentials in the suite are the published example values:
+AKIDEXAMPLE / wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY

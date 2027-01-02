@@ -1,0 +1,45 @@
+namespace stratus.provider.aws
+
+priv const KEY: str = "AKIDEXAMPLE"
+priv const SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+test "suite get-vanilla matches published authorization" {
+    provide { crypto.Unaudited } {
+        let auth = authorization(
+            "GET", "/", "",
+            [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+            b"",
+            KEY, SECRET, "us-east-1", "service", "20150830T123600Z",
+        )?
+        assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    }
+}
+
+test "suite query order matches published authorization" {
+    provide { crypto.Unaudited } {
+        let auth = authorization(
+            "GET", "/", "Param1=value2&Param1=Value1",
+            [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+            b"",
+            KEY, SECRET, "us-east-1", "service", "20150830T123600Z",
+        )?
+        assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=eedbc4e291e521cf13422ffca22be7d2eb8146eecf653089df300a15b2382bd1"
+    }
+}
+
+test "suite header trim matches published authorization" {
+    provide { crypto.Unaudited } {
+        let auth = authorization(
+            "GET", "/", "",
+            [
+                ("host", "example.amazonaws.com"),
+                ("my-header1", "value1"),
+                ("my-header2", "\"a   b   c\""),
+                ("x-amz-date", "20150830T123600Z"),
+            ],
+            b"",
+            KEY, SECRET, "us-east-1", "service", "20150830T123600Z",
+        )?
+        assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;my-header1;my-header2;x-amz-date, Signature=acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"
+    }
+}

@@ -42,6 +42,13 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 8. **Security review owner/timing:** launch gate remains; no reviewer assigned in this rewrite.
 9. **Vendor `s3.sigv4`?** Depend on the first-party package that moves with the Blood pin. Do not vendor.
 
+## SigV4
+
+- Official AWS zip `https://docs.aws.amazon.com/general/latest/gr/samples/aws-sig-v4-test-suite.zip` returns 404 as of this run. Fixtures under `testdata/sigv4/` are the published suite cases mirrored by AWS SDK tests.
+- `s3.sigv4.sign` always adds `x-amz-content-sha256`, so it cannot match classic suite `Authorization` values (those omit that header). Production AWS calls use `s3.sigv4`. Golden suite vectors (`get-vanilla`, query order, header trim) use Stratus's suite signer.
+- `s3.sigv4` accepts `service_name` other than `s3` (verified with `lambda` and `iam`) and session tokens.
+- `crypto.awslc` layers can only be provided from `main` or a test, and the provide must sit in `main` itself. Nested `provide` inside `cli.run_as` is refused.
+
 ## M2 provider wiring
 
 Until M3/M4 land real AWS and Cloudflare layers, the CLI provides `Provider.Memory`, an in-process fake backed by the local SQLite file. Engine tests use the same layer with `sql.sqlite.Memory`. Layer `let` bindings in Blood 0.0.30 are immutable, so the fake cannot keep a mutable `Map` in layer state.
