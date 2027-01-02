@@ -8,11 +8,11 @@ pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         .Detect => run_detect(args.json),
         .Status => run_status(args.json, args.config ?? "stratus.toml"),
         .Init { cloud } => run_init(args.json, cloud),
-        .Plan { refresh, .. } => run_plan(args.json, args.config ?? "stratus.toml", refresh),
-        .Deploy { no_rollback, dry_run, .. } => run_deploy(args.json, args.config ?? "stratus.toml", !no_rollback, dry_run),
+        .Plan { cloud, refresh, .. } => run_plan(args.json, args.config ?? "stratus.toml", refresh, cloud),
+        .Deploy { cloud, no_rollback, dry_run, .. } => run_deploy(args.json, args.config ?? "stratus.toml", !no_rollback, dry_run, cloud),
         .Drift => run_drift(args.json, args.config ?? "stratus.toml"),
         .Logs { .. } => not_ready(args.json, "logs"),
-        .Destroy { yes, .. } => run_destroy(args.json, args.config ?? "stratus.toml", yes || args.json),
+        .Destroy { yes, .. } => run_destroy(args.json, args.config ?? "stratus.toml", yes),
         .State { cmd } => run_state(args.json, args.config ?? "stratus.toml", cmd),
         .Mcp => not_ready(args.json, "mcp"),
     }
@@ -64,8 +64,8 @@ priv fn run_detect(json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn run_plan(json: bool, config_path: str, refresh: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db, stratus.provider.Provider } {
-    let planned = plan_now(config_path, refresh)
+priv fn run_plan(json: bool, config_path: str, refresh: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db, stratus.provider.Provider } {
+    let planned = plan_now(config_path, refresh, cloud)
     let Option.Some(pair) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
     let cfg = pair.0
     let plan = pair.1
@@ -79,9 +79,9 @@ priv fn run_plan(json: bool, config_path: str, refresh: bool) -> u8 needs { std.
     }
 }
 
-priv fn run_deploy(json: bool, config_path: str, rollback: bool, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sql.Db, stratus.provider.Provider } {
-    if dry_run { return run_plan(json, config_path, false) }
-    let planned = plan_now(config_path, false)
+priv fn run_deploy(json: bool, config_path: str, rollback: bool, dry_run: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sql.Db, stratus.provider.Provider } {
+    if dry_run { return run_plan(json, config_path, false, cloud) }
+    let planned = plan_now(config_path, false, cloud)
     let Option.Some(triple) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
     let plan = triple.1
     let applied: Option<()> = try stratus.engine.apply(plan.clone(), triple.2, rollback)
@@ -230,14 +230,20 @@ priv fn ok_state(json: bool, message: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn plan_now(config_path: str, refresh: bool) -> Option<(stratus.model.Config, stratus.engine.Plan, Vec<stratus.provider.Desired>)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
+priv fn plan_now(config_path: str, refresh: bool, cloud: Option<stratus.cli.Cloud>) -> Option<(stratus.model.Config, stratus.engine.Plan, Vec<stratus.provider.Desired>)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
     let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
     let Option.Some(cfg) = cfg_opt else { return .None }
-    let desired = if cfg.app.default_cloud is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
-    let _: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), "local")
+    // `--cloud` on plan/deploy overrides `app.default_cloud` for this run.
+    let target = match cloud {
+        .Some(.Aws) => stratus.model.Cloud.Aws,
+        .Some(.Cloudflare) => stratus.model.Cloud.Cloudflare,
+        .None => cfg.app.default_cloud,
+    }
+    let desired = if target is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
+    let _: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target), "local")
     let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
     let Option.Some(rows) = rows_opt else { return .None }
-    let plan_opt: Option<stratus.engine.Plan> = try stratus.engine.plan(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), desired, rows, refresh)
+    let plan_opt: Option<stratus.engine.Plan> = try stratus.engine.plan(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target), desired, rows, refresh)
     let Option.Some(plan) = plan_opt else { return .None }
     .Some((cfg, plan, desired))
 }

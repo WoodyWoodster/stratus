@@ -61,7 +61,7 @@ Cloudflare transport errors now include the underlying client error text, which 
 - App expansion never creates an R2 bucket for the app itself. The spec lists an optional R2 bucket for `static_site`, but `stratus.toml` has no key for it. That needs a config design decision.
 - `state push|pull|lock` for R2 uses the S3 API and needs R2 S3 access keys (`could not read shared AWS credentials` here). The scoped API token cannot do this.
 - `destroy --force` is parsed but ignored. A non-empty R2 bucket cannot be deleted; the smoke object was removed through the API first.
-- `--cloud` on `plan` and `deploy` is parsed but ignored; the cloud comes from `app.default_cloud`.
-- `--json` makes `destroy` skip the `--yes` requirement.
+- `--cloud` on `plan` and `deploy` was parsed but ignored; the cloud came from `app.default_cloud`. Fixed after this report: `--cloud` now overrides `app.default_cloud`.
+- `--json` made `destroy` skip the `--yes` requirement. Fixed after this report: `destroy` requires `--yes` either way.
 - The bare `/` URL can be served from Cloudflare's cache (`cf-cache-status: HIT`) for a short time after an update; cache-busting query strings showed the new content immediately.
 - Resource addresses are doubled, for example `cloudflare.cloudflare.worker.app` (matches the golden plans).
