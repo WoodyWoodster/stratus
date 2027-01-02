@@ -1,0 +1,30 @@
+namespace stratus.expand
+
+pub fn cloudflare(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> {
+    let kind = cfg.app.kind ?? stratus.model.Kind.StaticSite
+    let script = "${cfg.app.name}-${cfg.app.stage}"
+    let worker = cf_addr("cloudflare.worker", "app")
+    let sub = cf_addr("cloudflare.worker_subdomain", "app")
+    let dir = if kind is .StaticSite { (cfg.build.output ?? "dist").clone() } else { "" }
+    let entry = (cfg.function.entry ?? "").clone()
+    [
+        cf_desired(worker.clone(), stratus.provider.aws.obj([
+            ("script", script.clone()),
+            ("account_env", cfg.cloudflare.account_id_env.clone()),
+            ("dir", dir),
+            ("entry", entry),
+        ]), []),
+        cf_desired(sub, stratus.provider.aws.obj([
+            ("script", script.clone()),
+            ("account_env", cfg.cloudflare.account_id_env.clone()),
+        ]), [worker.clone()]),
+    ]
+}
+
+priv fn cf_addr(type_name: str, name: str) -> stratus.provider.ResourceAddr {
+    stratus.provider.ResourceAddr { provider: "cloudflare", type_name: type_name.clone(), name: name.clone() }
+}
+
+priv fn cf_desired(addr: stratus.provider.ResourceAddr, inputs: std.json.Value, depends_on: Vec<stratus.provider.ResourceAddr>) -> stratus.provider.Desired {
+    stratus.provider.Desired { addr: addr.clone(), inputs: inputs.clone(), depends_on: depends_on.clone() }
+}

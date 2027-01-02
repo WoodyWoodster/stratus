@@ -26,7 +26,7 @@ pub layer stratus.provider.Provider.Aws: stratus.provider.Provider needs { http.
     }
 
     fn read(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> fails { stratus.provider.ProviderError } {
-        read_resource(addr, remote_id)?
+        aws_read(addr, remote_id)?
     }
 
     fn diff(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Change {
@@ -34,15 +34,15 @@ pub layer stratus.provider.Provider.Aws: stratus.provider.Provider needs { http.
     }
 
     fn create(d: stratus.provider.Desired) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
-        create_resource(d)?
+        aws_create(d)?
     }
 
     fn update(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
-        update_resource(d, o)?
+        aws_update(d, o)?
     }
 
     fn delete(o: stratus.provider.Observed) -> () fails { stratus.provider.ProviderError } {
-        delete_resource(o)?
+        aws_delete(o)?
     }
 }
 
@@ -51,6 +51,22 @@ priv fn profile_of(d_aws_region: str) -> str { let _ = d_aws_region; "default" }
 priv fn region_of(inputs: std.json.Value) -> str {
     let r = str_field(inputs, "region")
     if r.is_empty() { "us-east-1" } else { r.clone() }
+}
+
+pub fn aws_create(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    create_resource(d)?
+}
+
+pub fn aws_update(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    update_resource(d, o)?
+}
+
+pub fn aws_delete(o: stratus.provider.Observed) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    delete_resource(o)?
+}
+
+pub fn aws_read(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    read_resource(addr, remote_id)?
 }
 
 priv fn create_resource(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {

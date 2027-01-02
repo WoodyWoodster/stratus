@@ -1,0 +1,83 @@
+namespace stratus.provider.cloudflare
+
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Bearer-token call to the Cloudflare API. Parses the `{success, errors, result}` envelope.
+pub fn call(method: str, path: str, body: str, token: str) -> Reply needs { http.Client } fails { stratus.provider.ProviderError } {
+    let url = "https://api.cloudflare.com/client/v4$path"
+    let req = request_for(method, url, body)
+    let req = req.with_bearer(token) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid cloudflare token header" } }
+    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error" } }
+    let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable cloudflare body: $e" } }
+    if resp.status == 429 || resp.status >= 500 {
+        fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare ${resp.status}", retry_after_ms: retry_ms(resp.retry_after_secs()) }
+    }
+    if resp.status == 401 || resp.status == 403 {
+        fail stratus.provider.ProviderError { kind: .Auth, message: envelope_error(text) }
+    }
+    if resp.status == 404 {
+        fail stratus.provider.ProviderError { kind: .NotFound, message: envelope_error(text) }
+    }
+    if resp.status < 200 || resp.status > 299 || !envelope_ok(text) {
+        fail stratus.provider.ProviderError { kind: .Invalid, message: envelope_error(text) }
+    }
+    Reply { status: resp.status, body: text }
+}
+
+pub fn token() -> str needs { std.sys.Env } fails { stratus.provider.ProviderError } {
+    let Option.Some(t) = std.sys.Env.var("CLOUDFLARE_API_TOKEN") else {
+        fail stratus.provider.ProviderError { kind: .Auth, message: "CLOUDFLARE_API_TOKEN is not set" }
+    }
+    if t.is_empty() { fail stratus.provider.ProviderError { kind: .Auth, message: "CLOUDFLARE_API_TOKEN is empty" } }
+    t.clone()
+}
+
+pub fn account_id(env_name: str) -> str needs { std.sys.Env } fails { stratus.provider.ProviderError } {
+    let Option.Some(id) = std.sys.Env.var(env_name) else {
+        fail stratus.provider.ProviderError { kind: .Auth, message: "$env_name is not set" }
+    }
+    id.clone()
+}
+
+pub fn envelope_ok(body: str) -> bool {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let Option.Some(v) = parsed else { return false }
+    let Option.Some(success) = v.get_view("success") else { return false }
+    success.as_bool() ?? false
+}
+
+pub fn envelope_error(body: str) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let Option.Some(v) = parsed else { return body.clone() }
+    let Option.Some(errors) = v.get_view("errors") else { return body.clone() }
+    let Option.Some(first) = errors.at_view(0) else { return body.clone() }
+    let Option.Some(msg) = first.get_view("message") else { return body.clone() }
+    msg.as_str() ?? body.clone()
+}
+
+pub fn result_str(body: str, key: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let Option.Some(v) = parsed else { return .None }
+    let Option.Some(result) = v.get_view("result") else { return .None }
+    let Option.Some(found) = result.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn retry_ms(secs: Option<u64>) -> Option<u64> {
+    match secs {
+        .Some(n) => Option.Some<u64>(n * 1000),
+        .None => Option.None<u64>,
+    }
+}
+
+priv fn request_for(method: str, url: str, body: str) -> http.ClientRequest {
+    let req = if method == "GET" { http.ClientRequest.get(url) }
+    else if method == "PUT" { http.ClientRequest.put(url) }
+    else if method == "POST" { http.ClientRequest.post(url) }
+    else if method == "DELETE" { http.ClientRequest.delete(url) }
+    else { http.ClientRequest.post(url) }
+    if body.is_empty() { req } else { req.with_json_body(body.clone()) }
+}

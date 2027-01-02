@@ -49,6 +49,13 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 - `s3.sigv4` accepts `service_name` other than `s3` (verified with `lambda` and `iam`) and session tokens.
 - `crypto.awslc` layers can only be provided from `main` or a test, and the provide must sit in `main` itself. Nested `provide` inside `cli.run_as` is refused.
 
+## Cloudflare provider
+
+- Auth is `CLOUDFLARE_API_TOKEN` plus the account id env named in config (default `CLOUDFLARE_ACCOUNT_ID`).
+- Static assets follow Cloudflare's direct-upload API: manifest session, multipart upload, completion JWT on the script.
+- Blood 0.0.30 has no BLAKE3. Asset hashes are the first 32 hex characters of SHA-256, which Cloudflare accepts, and they do not dedupe against Wrangler.
+- The CLI provides `Provider.Clouds`, which dispatches on `addr.provider`.
+
 ## AWS provider
 
 - Credentials: env keys first, then `~/.aws/credentials` for the chosen profile. SSO and `credential_process` stay out of v0.

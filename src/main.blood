@@ -114,7 +114,7 @@ priv fn run_destroy(json: bool, config_path: str, yes: bool) -> u8 needs { std.s
 priv fn plan_now(config_path: str, refresh: bool) -> Option<(stratus.model.Config, stratus.engine.Plan)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
     let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
     let Option.Some(cfg) = cfg_opt else { return .None }
-    let desired = if cfg.app.default_cloud is .Aws { stratus.expand.aws(cfg) } else { [] }
+    let desired = if cfg.app.default_cloud is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
     let _: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), "local")
     let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
     let Option.Some(rows) = rows_opt else { return .None }
@@ -229,7 +229,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args =>
             try { std.sys.Fs.make_dir_all(".stratus")? } catch { std.sys.IoError { .. } => return 1 }
             try {
-                provide { sql.sqlite.Open(".stratus/state.db", .{}), stratus.provider.Provider.Aws } {
+                provide { sql.sqlite.Open(".stratus/state.db", .{}), stratus.provider.Provider.Clouds } {
                     let _: Option<()> = try aws_sign_warmup()
                     run(args)
                 }

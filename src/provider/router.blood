@@ -1,0 +1,46 @@
+namespace stratus.provider
+
+/// Dispatches each resource to the AWS or Cloudflare layer by `addr.provider`.
+pub layer stratus.provider.Provider.Clouds: stratus.provider.Provider needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    fn name() -> str { "clouds" }
+
+    fn resource_types() -> Vec<str> {
+        [
+            "aws.s3.bucket",
+            "cloudflare.worker",
+            "cloudflare.worker_subdomain",
+            "cloudflare.r2.bucket",
+            "cloudflare.dns.record",
+        ]
+    }
+
+    fn validate(d: Desired) -> Vec<Diagnostic> {
+        if d.addr.name.is_empty() {
+            [Diagnostic { addr: ResourceAddr.text(d.addr), message: "name is empty" }]
+        } else { [] }
+    }
+
+    fn read(addr: ResourceAddr, remote_id: str) -> Option<Observed> fails { ProviderError } {
+        if addr.provider == "cloudflare" { stratus.provider.cloudflare.cf_read(addr, remote_id)? }
+        else { stratus.provider.aws.aws_read(addr, remote_id)? }
+    }
+
+    fn diff(d: Desired, o: Observed) -> Change {
+        if d.inputs == o.attrs { .Noop } else { .Update { fields: ["attrs"] } }
+    }
+
+    fn create(d: Desired) -> Observed fails { ProviderError } {
+        if d.addr.provider == "cloudflare" { stratus.provider.cloudflare.cf_create(d)? }
+        else { stratus.provider.aws.aws_create(d)? }
+    }
+
+    fn update(d: Desired, o: Observed) -> Observed fails { ProviderError } {
+        if d.addr.provider == "cloudflare" { stratus.provider.cloudflare.cf_create(d)? }
+        else { stratus.provider.aws.aws_update(d, o)? }
+    }
+
+    fn delete(o: Observed) -> () fails { ProviderError } {
+        if o.addr.provider == "cloudflare" { stratus.provider.cloudflare.cf_delete(o)? }
+        else { stratus.provider.aws.aws_delete(o)? }
+    }
+}

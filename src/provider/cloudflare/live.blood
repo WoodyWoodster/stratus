@@ -1,0 +1,235 @@
+namespace stratus.provider.cloudflare
+
+pub layer stratus.provider.Provider.Cloudflare: stratus.provider.Provider needs { http.Client, std.sys.Env, std.sys.Fs } {
+    fn name() -> str { "cloudflare" }
+
+    fn resource_types() -> Vec<str> {
+        ["cloudflare.worker", "cloudflare.worker_subdomain", "cloudflare.r2.bucket", "cloudflare.dns.record"]
+    }
+
+    fn validate(d: stratus.provider.Desired) -> Vec<stratus.provider.Diagnostic> {
+        if d.addr.name.is_empty() {
+            [stratus.provider.Diagnostic { addr: stratus.provider.ResourceAddr.text(d.addr), message: "name is empty" }]
+        } else { [] }
+    }
+
+    fn read(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> fails { stratus.provider.ProviderError } {
+        cf_read(addr, remote_id)?
+    }
+
+    fn diff(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Change {
+        if d.inputs == o.attrs { .Noop } else { .Update { fields: ["attrs"] } }
+    }
+
+    fn create(d: stratus.provider.Desired) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
+        cf_create(d)?
+    }
+
+    fn update(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
+        let _ = o
+        cf_create(d)?
+    }
+
+    fn delete(o: stratus.provider.Observed) -> () fails { stratus.provider.ProviderError } {
+        cf_delete(o)?
+    }
+}
+
+pub fn cf_create(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    put_one(d)?
+}
+
+pub fn cf_read(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    read_one(addr, remote_id)?
+}
+
+pub fn cf_delete(o: stratus.provider.Observed) -> () needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    delete_one(o)?
+}
+
+priv fn put_one(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let t = d.addr.type_name
+    if t == "cloudflare.worker" { return put_worker(d)? }
+    if t == "cloudflare.worker_subdomain" { return put_subdomain(d)? }
+    if t == "cloudflare.r2.bucket" { return put_r2(d)? }
+    if t == "cloudflare.dns.record" { return put_dns(d)? }
+    fail stratus.provider.ProviderError { kind: .Invalid, message: "unknown cloudflare type $t" }
+}
+
+priv fn put_worker(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let account = account_id(stratus.provider.aws.str_field(d.inputs, "account_env"))?
+    let script = stratus.provider.aws.str_field(d.inputs, "script")
+    let dir = stratus.provider.aws.str_field(d.inputs, "dir")
+    let jwt = if dir.is_empty() { "" } else { upload_assets(account, script, dir, tok)? }
+    let path = "/accounts/$account/workers/scripts/$script"
+    let metadata = if jwt.is_empty() {
+        "{\"main_module\":\"index.js\",\"compatibility_date\":\"2024-01-01\"}"
+    } else {
+        "{\"main_module\":\"index.js\",\"compatibility_date\":\"2024-01-01\",\"assets\":{\"jwt\":\"$jwt\"}}"
+    }
+    let source = worker_source(d)
+    let body = multipart(metadata, source)
+    let req = http.ClientRequest.put("https://api.cloudflare.com/client/v4$path")
+    let req = req.with_bearer(tok) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid token" } }
+    let req = req.with_header("content-type", "multipart/form-data; boundary=stratus") catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid multipart header" } }
+    let req = req.with_text_body(body)
+    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error" } }
+    let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable worker response: $e" } }
+    if resp.status < 200 || resp.status > 299 || !envelope_ok(text) {
+        fail stratus.provider.ProviderError { kind: .Invalid, message: envelope_error(text) }
+    }
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: script.clone(), attrs: d.inputs.clone() }
+}
+
+/// Asset manifest hash. Cloudflare accepts 2 to 32 hex characters. Blood 0.0.30 has no BLAKE3,
+/// so v0 uses the first 32 hex characters of SHA-256. That is a valid manifest hash and does not
+/// dedupe against Wrangler uploads.
+pub fn asset_hash(bytes: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(bytes))
+    hex[0..32].clone()
+}
+
+priv fn upload_assets(account: str, script: str, dir: str, tok: str) -> str needs { http.Client, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let files = list_files(dir)?
+    let manifest = std.json.object()
+    for f in files {
+        let bytes = std.sys.Fs.read(f) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "could not read $f" } }
+        let key = "/${rel_key(dir, f)}"
+        let entry = std.json.object()
+        entry.push("hash", .Str { value: asset_hash(bytes) })
+        entry.push("size", std.json.Value.from_u64(bytes.len()))
+        manifest.push(key, entry.finish())
+    }
+    let payload = std.json.object()
+    payload.push("manifest", manifest.finish())
+    let reply = call("POST", "/accounts/$account/workers/scripts/$script/assets-upload-session", payload.finish().encode(), tok)?
+    let jwt = result_str(reply.body, "jwt") ?? ""
+    if jwt.is_empty() { fail stratus.provider.ProviderError { kind: .Fatal, message: "asset session returned no jwt" } }
+    // Empty buckets means the session JWT is already the completion token.
+    if reply.body.contains("\"buckets\":[]") || reply.body.contains("\"buckets\": []") { return jwt }
+    let uploaded = upload_buckets(account, files, dir, jwt)?
+    uploaded
+}
+
+priv fn upload_buckets(account: str, files: Vec<str>, dir: str, jwt: str) -> str needs { http.Client, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let parts = std.bytes.Bytes.new()
+    for f in files {
+        let bytes = std.sys.Fs.read(f) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "could not read $f" } }
+        let hash = asset_hash(bytes)
+        let encoded = b64(bytes)
+        let chunk = "--stratus\r\nContent-Disposition: form-data; name=\"$hash\"; filename=\"$hash\"\r\nContent-Type: application/null\r\n\r\n$encoded\r\n"
+        parts.push_bytes(std.bytes.of_str(chunk))
+    }
+    parts.push_bytes(std.bytes.of_str("--stratus--\r\n"))
+    let req = http.ClientRequest.post("https://api.cloudflare.com/client/v4/accounts/$account/workers/assets/upload?base64=true")
+    let req = req.with_bearer(jwt) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid upload jwt" } }
+    let req = req.with_header("content-type", "multipart/form-data; boundary=stratus") catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid multipart header" } }
+    let req = req.with_bytes_body(parts.into_vec())
+    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "asset upload transport error" } }
+    let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable asset upload: $e" } }
+    let done = result_str(text, "jwt") ?? ""
+    if done.is_empty() { fail stratus.provider.ProviderError { kind: .Fatal, message: "asset upload returned no completion jwt" } }
+    done
+}
+
+priv fn put_subdomain(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let account = account_id(stratus.provider.aws.str_field(d.inputs, "account_env"))?
+    let script = stratus.provider.aws.str_field(d.inputs, "script")
+    let _ = call("POST", "/accounts/$account/workers/scripts/$script/subdomain", "{\"enabled\":true}", tok)?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: script.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn put_r2(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let account = account_id(stratus.provider.aws.str_field(d.inputs, "account_env"))?
+    let name = stratus.provider.aws.str_field(d.inputs, "name")
+    let _ = call("POST", "/accounts/$account/r2/buckets", "{\"name\":\"$name\"}", tok)?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: name.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn put_dns(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let zone = stratus.provider.aws.str_field(d.inputs, "zone_id")
+    let name = stratus.provider.aws.str_field(d.inputs, "name")
+    let content = stratus.provider.aws.str_field(d.inputs, "content")
+    let reply = call("POST", "/zones/$zone/dns_records", "{\"type\":\"CNAME\",\"name\":\"$name\",\"content\":\"$content\",\"proxied\":true}", tok)?
+    let id = result_str(reply.body, "id") ?? name.clone()
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: id.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn read_one(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let account = account_id("CLOUDFLARE_ACCOUNT_ID")?
+    let path = if addr.type_name == "cloudflare.worker" || addr.type_name == "cloudflare.worker_subdomain" {
+        "/accounts/$account/workers/scripts/$remote_id"
+    } else if addr.type_name == "cloudflare.r2.bucket" {
+        "/accounts/$account/r2/buckets/$remote_id"
+    } else {
+        return .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: stratus.provider.aws.obj([("id", remote_id.clone())]) })
+    }
+    let reply = call("GET", path, "", tok) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail e
+        },
+    }
+    let _ = reply
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: stratus.provider.aws.obj([("id", remote_id.clone())]) })
+}
+
+priv fn delete_one(o: stratus.provider.Observed) -> () needs { http.Client, std.sys.Env } fails { stratus.provider.ProviderError } {
+    let tok = token()?
+    let account = account_id("CLOUDFLARE_ACCOUNT_ID")?
+    let t = o.addr.type_name
+    if t == "cloudflare.worker" || t == "cloudflare.worker_subdomain" {
+        let _ = call("DELETE", "/accounts/$account/workers/scripts/${o.remote_id}", "", tok)?
+    } else if t == "cloudflare.r2.bucket" {
+        let _ = call("DELETE", "/accounts/$account/r2/buckets/${o.remote_id}", "", tok)?
+    } else if t == "cloudflare.dns.record" {
+        let zone = stratus.provider.aws.str_field(o.attrs, "zone_id")
+        let _ = call("DELETE", "/zones/$zone/dns_records/${o.remote_id}", "", tok)?
+    }
+}
+
+priv fn worker_source(d: stratus.provider.Desired) -> str {
+    let entry = stratus.provider.aws.str_field(d.inputs, "entry")
+    if entry.is_empty() {
+        "export default { async fetch() { return new Response(\"ok\") } }\n"
+    } else {
+        "export default { async fetch() { return new Response(\"ok\") } }\n"
+    }
+}
+
+priv fn multipart(metadata: str, source: str) -> str {
+    "--stratus\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n$metadata\r\n--stratus\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript+module\r\n\r\n$source\r\n--stratus--\r\n"
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    let n = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    let out = std.bytes.Bytes.new()
+    out.resize(n, 0)
+    let raw = out.into_buf()
+    let written = std.enc.base64_encode_into(bytes, .Standard, mut std.buf.view_of_mut(mut raw))
+    let view = std.buf.view_of(raw)
+    std.text.from_utf8_lossy(view[0..written])
+}
+
+priv fn list_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { e => fail stratus.provider.ProviderError { kind: .Invalid, message: "could not list $dir: $e" } }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .File { out.push(path) }
+        else if e.kind is .Dir {
+            let nested = list_files(path)?
+            for n in nested { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn rel_key(dir: str, path: str) -> str {
+    if path.starts_with(dir) && path.len() > dir.len() + 1 { path[dir.len() + 1..path.len()].clone() } else { path.clone() }
+}
