@@ -1,0 +1,105 @@
+namespace stratus.model
+
+/// Cloud-neutral app kinds. `database` and `queue` are reserved names for later.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum Kind {
+    StaticSite,
+    Function,
+    ContainerService,
+}
+
+/// Cloud chosen per deploy.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum Cloud {
+    Aws,
+    Cloudflare,
+}
+
+/// Secret reference stored in config. Values are never written to state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SecretRef {
+    pub from: str,
+    pub name: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct App {
+    pub name: str,
+    pub kind: Option<Kind> = .None,
+    pub default_cloud: Cloud = .Aws,
+    pub stage: str = "prod",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Build {
+    pub command: Option<str> = .None,
+    pub output: Option<str> = .None,
+    pub spa: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Function {
+    pub entry: Option<str> = .None,
+    pub runtime: str = "node",
+    pub handler: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AwsCloud {
+    pub r#region: str = "us-east-1",
+    pub profile: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CloudflareCloud {
+    pub account_id_env: str = "CLOUDFLARE_ACCOUNT_ID",
+    pub workers_subdomain: bool = true,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StateCfg {
+    pub backend: str = "local",
+    pub bucket: Option<str> = .None,
+    pub prefix: str = "stratus",
+}
+
+/// Validated `stratus.toml`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Config {
+    pub app: App,
+    pub build: Build = Build {},
+    pub function: Function = Function {},
+    pub env: Vec<(str, str)> = [],
+    pub secrets: Vec<(str, SecretRef)> = [],
+    pub aws: AwsCloud = AwsCloud {},
+    pub cloudflare: CloudflareCloud = CloudflareCloud {},
+    pub state: StateCfg = StateCfg {},
+}
+
+pub fn Kind.parse(text: str) -> Option<Kind> {
+    if text == "static_site" { return .Some(.StaticSite) }
+    if text == "function" { return .Some(.Function) }
+    if text == "container_service" { return .Some(.ContainerService) }
+    .None
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .StaticSite => "static_site",
+        .Function => "function",
+        .ContainerService => "container_service",
+    }
+}
+
+pub fn Cloud.parse(text: str) -> Option<Cloud> {
+    if text == "aws" { return .Some(.Aws) }
+    if text == "cloudflare" { return .Some(.Cloudflare) }
+    .None
+}
+
+pub fn Cloud.name(c: Cloud) -> str {
+    match c {
+        .Aws => "aws",
+        .Cloudflare => "cloudflare",
+    }
+}

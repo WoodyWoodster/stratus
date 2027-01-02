@@ -1,0 +1,10 @@
+namespace stratus.config
+
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub message: str,
+}
+
+pub fn fail_msg(message: str) -> Error {
+    Error { message: message.clone() }
+}

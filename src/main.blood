@@ -1,41 +1,154 @@
 namespace stratus
 
-/// Dispatch a parsed CLI invocation. Unimplemented commands fail with exit 1
-/// until later milestones fill them in. `--json` always writes one JSON document.
-pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Stdio } {
-    let name = command_name(args.cmd)
-    if args.verbose {
-        stratus.cli.write_stderr("stratus: running $name")
+pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } {
+    match args.cmd {
+        .Detect => run_detect(args.json),
+        .Status => run_status(args.json, args.config ?? "stratus.toml"),
+        .Init { .. } => not_ready(args.json, "init"),
+        .Plan { .. } => run_plan(args.json, args.config ?? "stratus.toml"),
+        .Deploy { .. } => not_ready(args.json, "deploy"),
+        .Drift => not_ready(args.json, "drift"),
+        .Logs { .. } => not_ready(args.json, "logs"),
+        .Destroy { .. } => not_ready(args.json, "destroy"),
+        .State { .. } => not_ready(args.json, "state"),
+        .Mcp => not_ready(args.json, "mcp"),
     }
-    if args.json {
-        try {
-            stratus.cli.write_json(stratus.cli.not_implemented_json(name))?
-        } catch {
-            std.sys.IoError { .. } => return stratus.cli.GENERIC,
-        }
-    } else {
-        stratus.cli.write_stderr("stratus: $name is not implemented yet")
-    }
-    stratus.cli.GENERIC
 }
 
-priv fn command_name(cmd: stratus.cli.Cmd) -> str {
-    match cmd {
-        .Init { .. } => "init",
-        .Detect => "detect",
-        .Plan { .. } => "plan",
-        .Deploy { .. } => "deploy",
-        .Status => "status",
-        .Drift => "drift",
-        .Logs { .. } => "logs",
-        .Destroy { .. } => "destroy",
-        .State { .. } => "state",
-        .Mcp => "mcp",
+priv fn run_detect(json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try stratus.detect.run(".")) {
+        .Ok(report) => {
+            if json {
+                write_encoded(report)
+            } else {
+                try {
+                    stratus.cli.write_stdout("kind: ${report.kind}\nframework: ${report.framework}\noutput: ${report.output}\n")?
+                    stratus.cli.OK
+                } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+            }
+        },
+        .Err(stratus.detect.Error.Ambiguous { candidates }) => {
+            if json {
+                write_encoded(candidates)
+            } else {
+                stratus.cli.write_stderr("stratus: detection is ambiguous")
+                stratus.cli.DETECT
+            }
+        },
+        .Err(stratus.detect.Error.Unsupported { report }) => {
+            let message = if report.reasons.len() > 0 { report.reasons[0].clone() } else { "unsupported app" }
+            emit_detect_error(json, message, stratus.cli.DETECT)
+        },
+        .Err(stratus.detect.Error.Io { message }) => {
+            emit_detect_error(json, message, stratus.cli.GENERIC)
+        },
     }
+}
+
+priv fn run_plan(json: bool, config_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let nodes = [stratus.graph.Node { addr: "app.${cfg.app.name}", depends_on: [] }]
+    let order_opt: Option<Vec<str>> = try stratus.graph.sort(nodes.to_vec())
+    let Option.Some(order) = order_opt else { return fail_cmd(json, stratus.cli.GENERIC, "resource graph is invalid") }
+    if json {
+        let obj = std.json.object()
+        obj.push("schema", .Str { value: "stratus.plan.v1" })
+        obj.push("app", .Str { value: cfg.app.name.clone() })
+        obj.push("stage", .Str { value: cfg.app.stage.clone() })
+        let order_json = std.json.encode(order)
+        let parsed_order: Option<std.json.Value> = try std.json.Value.parse(order_json)
+        obj.push("order", parsed_order ?? .Null)
+        try {
+            stratus.cli.write_json(obj.finish())?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    } else {
+        try {
+            stratus.cli.write_stdout("Plan: ${order.len()} node(s)\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn run_status(json: bool, config_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let opened: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), "local")
+    if opened is .None { return fail_cmd(json, stratus.cli.GENERIC, "could not open state") }
+    let locked: Option<()> = try stratus.state.acquire_lock("state", "status", "1970-01-01T00:00:00Z", "1970-01-01T01:00:00Z")
+    if locked is .None { return fail_cmd(json, stratus.cli.LOCKED, "state is locked") }
+    let _: Option<()> = try stratus.state.append_event("status", "1970-01-01T00:00:00Z", stratus.events.LOCK_ACQUIRED, .None, .None)
+    let events_opt: Option<Vec<stratus.state.EventRow>> = try stratus.state.list_events("status")
+    let event_count = match events_opt {
+        .Some(rows) => rows.len(),
+        .None => 0,
+    }
+    let serial_opt: Option<i64> = try stratus.state.serial()
+    let Option.Some(serial) = serial_opt else {
+        let _: Option<()> = try stratus.state.release_lock("state", "status")
+        return fail_cmd(json, stratus.cli.GENERIC, "could not read state serial")
+    }
+    let _: Option<()> = try stratus.state.release_lock("state", "status")
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        obj.push("app", .Str { value: cfg.app.name.clone() })
+        obj.push("stage", .Str { value: cfg.app.stage.clone() })
+        obj.push("serial", std.json.Value.from_i64(serial))
+        obj.push("events", std.json.Value.from_u64(event_count))
+        try {
+            stratus.cli.write_json(obj.finish())?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    } else {
+        try {
+            stratus.cli.write_stdout("${cfg.app.name} (${cfg.app.stage}) serial $serial\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn write_encoded<T: std.Json>(value: T) -> u8 needs { std.sys.Stdio } {
+    let line = std.json.encode(value)
+    line.push("\n")
+    try {
+        std.sys.Stdio.write_out(line)?
+        stratus.cli.OK
+    } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+}
+
+priv fn emit_detect_error(json: bool, message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    fail_cmd(json, code, message)
+}
+
+priv fn not_ready(json: bool, name: str) -> u8 needs { std.sys.Stdio } {
+    fail_cmd(json, stratus.cli.GENERIC, "$name is not implemented yet")
+}
+
+priv fn fail_cmd(json: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        try { stratus.cli.write_json(stratus.cli.error_json(code, message))? } catch { std.sys.IoError { .. } => return stratus.cli.GENERIC }
+    } else {
+        stratus.cli.write_stderr("stratus: $message")
+    }
+    code
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.sys.Host } {
-        cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args => run(args) }
+        cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args =>
+            try { std.sys.Fs.make_dir_all(".stratus")? } catch { std.sys.IoError { .. } => return 1 }
+            try {
+                provide { sql.sqlite.Open(".stratus/state.db", .{}) } {
+                    run(args)
+                }
+            } catch {
+                e => {
+                    stratus.cli.write_stderr("stratus: could not open state: $e")
+                    1
+                },
+            }
+        }
     }
 }

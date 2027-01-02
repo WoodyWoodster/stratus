@@ -1,0 +1,79 @@
+namespace stratus.config
+
+priv const SAMPLE: str = """
+[app]
+name = "shop"
+kind = "static_site"
+default_cloud = "aws"
+stage = "prod"
+
+[build]
+command = "npm run build"
+output = "dist"
+spa = true
+
+[env]
+LOG_LEVEL = "info"
+
+[env.secrets]
+DATABASE_URL = { from = "env", name = "DATABASE_URL" }
+
+[cloud.aws]
+region = "us-west-2"
+profile = "default"
+
+[cloud.cloudflare]
+account_id_env = "CLOUDFLARE_ACCOUNT_ID"
+workers_subdomain = true
+
+[state]
+backend = "local"
+"""
+
+test "parses the spec sample config" {
+    let cfg = parse(SAMPLE)?
+    assert cfg.app.name == "shop"
+    assert cfg.app.kind is .Some(.StaticSite)
+    assert cfg.app.default_cloud is .Aws
+    assert cfg.build.output is .Some("dist")
+    assert cfg.build.spa
+    assert cfg.aws.r#region == "us-west-2"
+    assert cfg.secrets.len() == 1
+    assert cfg.env.len() == 1
+}
+
+test "unknown keys are errors" {
+    let text = """
+    [app]
+    name = "shop"
+    colour = "blue"
+    """
+    let parsed: Option<stratus.model.Config> = try parse(text)
+    assert parsed is .None
+}
+
+test "missing app name is an error" {
+    let parsed: Option<stratus.model.Config> = try parse("[app]\nstage = \"prod\"\n")
+    assert parsed is .None
+}
+
+test "reserved database table is an error" {
+    let text = """
+    [app]
+    name = "shop"
+    [database]
+    engine = "postgres"
+    """
+    let parsed: Option<stratus.model.Config> = try parse(text)
+    assert parsed is .None
+}
+
+test "invalid cloud is an error" {
+    let text = """
+    [app]
+    name = "shop"
+    default_cloud = "gcp"
+    """
+    let parsed: Option<stratus.model.Config> = try parse(text)
+    assert parsed is .None
+}

@@ -1,0 +1,31 @@
+namespace stratus.state
+
+/// Schema v1 from the spec. Applied through `sql.migrate`.
+pub const MIGRATION_V1: str = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE resources (
+  addr TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  type_name TEXT NOT NULL,
+  remote_id TEXT NOT NULL,
+  inputs_json TEXT NOT NULL,
+  attrs_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE deps (addr TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY (addr, depends_on));
+CREATE TABLE runs (
+  id TEXT PRIMARY KEY, command TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+  result TEXT, plan_json TEXT
+);
+CREATE TABLE events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  addr TEXT, data_json TEXT
+);
+CREATE TABLE locks (name TEXT PRIMARY KEY, holder TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+"""
+
+pub fn migrations() -> [sql.Migration; 1] {
+    [sql.Migration { version: 1, name: "v1", up: MIGRATION_V1 }]
+}

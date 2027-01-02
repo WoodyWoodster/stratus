@@ -1,0 +1,65 @@
+namespace stratus.detect
+
+test "plain index.html is a static site" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("index.html", "<html></html>")?
+        let report = run(".")?
+        assert report.kind == "static_site"
+        assert report.framework == "plain-html"
+    }
+}
+
+test "vite package without a server is a static site" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.json", "{\"devDependencies\":{\"vite\":\"5.0.0\"}}")?
+        let report = run(".")?
+        assert report.kind == "static_site"
+        assert report.framework == "vite"
+        assert report.output == "dist"
+    }
+}
+
+test "wrangler worker is a function" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("wrangler.toml", "name = \"api\"\nmain = \"src/index.ts\"\n")?
+        let report = run(".")?
+        assert report.kind == "function"
+        assert report.framework == "cloudflare-worker"
+    }
+}
+
+test "next export is a static site" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.json", "{\"dependencies\":{\"next\":\"14.0.0\"}}")?
+        std.sys.write_text("next.config.js", "module.exports = { output: \"export\" }\n")?
+        let report = run(".")?
+        assert report.kind == "static_site"
+        assert report.output == "out"
+    }
+}
+
+test "next server output is unsupported" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.json", "{\"dependencies\":{\"next\":\"14.0.0\"}}")?
+        std.sys.write_text("next.config.js", "module.exports = {}\n")?
+        let failed = try run(".")
+        assert failed is .Err(Error.Unsupported { .. })
+    }
+}
+
+test "dockerfile is modeled but unsupported" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("Dockerfile", "FROM scratch\n")?
+        let failed = try run(".")
+        assert failed is .Err(Error.Unsupported { .. })
+    }
+}
+
+test "vite plus dockerfile is ambiguous" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.json", "{\"devDependencies\":{\"vite\":\"5.0.0\"}}")?
+        std.sys.write_text("Dockerfile", "FROM scratch\n")?
+        let failed = try run(".")
+        assert failed is .Err(Error.Ambiguous { .. })
+    }
+}

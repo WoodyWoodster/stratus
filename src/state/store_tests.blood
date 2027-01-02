@@ -1,0 +1,43 @@
+namespace stratus.state
+
+test "migrations create schema and meta" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_meta("shop", "prod", "aws", "lineage-1")?
+        assert meta_get("app")? is .Some("shop")
+        assert serial()? == 1
+        assert bump_serial()? == 2
+        assert meta_get("lineage")? is .Some("lineage-1")
+    }
+}
+
+test "events are append-only and ordered" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_meta("shop", "prod", "aws", "lineage-1")?
+        append_event("run-1", "2027-01-02T00:00:00Z", stratus.events.PLAN_CREATED, .None, .None)?
+        append_event("run-1", "2027-01-02T00:00:01Z", stratus.events.STEP_STARTED, .Some("aws.s3.bucket.site"), .None)?
+        let rows = list_events("run-1")?
+        assert rows.len() == 2
+        assert rows[0].kind == "plan.created"
+        assert rows[1].kind == "step.started"
+        assert rows[1].seq > rows[0].seq
+    }
+}
+
+test "lock contention fails for a different holder" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_meta("shop", "prod", "aws", "lineage-1")?
+        acquire_lock("state", "holder-a", "2027-01-02T00:00:00Z", "2027-01-02T01:00:00Z")?
+        let failed = try acquire_lock("state", "holder-b", "2027-01-02T00:10:00Z", "2027-01-02T01:10:00Z")
+        assert failed is .Err(Error.Locked { .. })
+        release_lock("state", "holder-a")?
+        acquire_lock("state", "holder-b", "2027-01-02T00:10:00Z", "2027-01-02T01:10:00Z")?
+    }
+}
+
+test "stale locks can be taken" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_meta("shop", "prod", "aws", "lineage-1")?
+        acquire_lock("state", "holder-a", "2027-01-02T00:00:00Z", "2027-01-02T00:05:00Z")?
+        acquire_lock("state", "holder-b", "2027-01-02T00:10:00Z", "2027-01-02T01:10:00Z")?
+    }
+}

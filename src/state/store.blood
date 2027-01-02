@@ -1,0 +1,138 @@
+namespace stratus.state
+
+@derive(sql.Row)
+pub struct MetaRow {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(sql.Row)
+pub struct LockRow {
+    pub name: str,
+    pub holder: str,
+    pub acquired_at: str,
+    pub expires_at: str,
+}
+
+@derive(sql.Row)
+pub struct EventRow {
+    pub seq: i64,
+    pub run_id: str,
+    pub at: str,
+    pub kind: str,
+    pub addr: Option<str>,
+    pub data_json: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Sql { message: str },
+    Locked { name: str, holder: str },
+    Missing { key: str },
+}
+
+/// Apply numbered migrations.
+pub fn migrate() -> u64 needs { sql.Db } fails { Error } {
+    try { sql.migrate(migrations())? } catch { _ => fail Error.Sql { message: "migration failed" } }
+}
+
+/// Create lineage and serial on first open.
+pub fn init_meta(app: str, stage: str, cloud: str, lineage: str) -> () needs { sql.Db } fails { Error } {
+    migrate()?
+    if meta_get("schema_version")? is .None {
+        meta_set("schema_version", "1")?
+        meta_set("app", app)?
+        meta_set("stage", stage)?
+        meta_set("cloud", cloud)?
+        meta_set("serial", "0")?
+        meta_set("lineage", lineage)?
+        let _ = bump_serial()?
+    }
+}
+
+pub fn meta_get(key: str) -> Option<str> needs { sql.Db } fails { Error } {
+    let row = try {
+        sql.query_opt<MetaRow>("SELECT key, value FROM meta WHERE key = ?", [sql.text(key)])?
+    } catch { _ => fail Error.Sql { message: "meta read failed" } }
+    match row {
+        .Some(r) => .Some(r.value),
+        .None => .None,
+    }
+}
+
+pub fn meta_set(key: str, value: str) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [sql.text(key), sql.text(value)],
+        )?
+    } catch { _ => fail Error.Sql { message: "meta write failed" } }
+}
+
+pub fn serial() -> i64 needs { sql.Db } fails { Error } {
+    let Option.Some(text) = meta_get("serial")? else { fail Error.Missing { key: "serial" } }
+    try { std.num.parse_i64(text)? } catch { _ => fail Error.Sql { message: "serial is not an integer" } }
+}
+
+pub fn bump_serial() -> i64 needs { sql.Db } fails { Error } {
+    let next = serial()? + 1
+    meta_set("serial", "$next")?
+    next
+}
+
+/// Append-only event. `kind` must be one of the documented names.
+pub fn append_event(run_id: str, at: str, kind: str, addr: Option<str>, data_json: Option<str>) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO events(run_id, at, kind, addr, data_json) VALUES(?, ?, ?, ?, ?)",
+            [sql.text(run_id), sql.text(at), sql.text(kind), sql_opt(addr), sql_opt(data_json)],
+        )?
+    } catch { _ => fail Error.Sql { message: "event write failed" } }
+}
+
+pub fn list_events(run_id: str) -> Vec<EventRow> needs { sql.Db } fails { Error } {
+    try {
+        sql.query_as<EventRow>(
+            "SELECT seq, run_id, at, kind, addr, data_json FROM events WHERE run_id = ? ORDER BY seq",
+            [sql.text(run_id)],
+        )?
+    } catch { _ => fail Error.Sql { message: "event read failed" } }
+}
+
+/// Acquire a local lock. Fails if another unexpired holder owns `name`.
+pub fn acquire_lock(name: str, holder: str, now: str, expires_at: str) -> () needs { sql.Db } fails { Error } {
+    let existing = try {
+        sql.query_opt<LockRow>("SELECT name, holder, acquired_at, expires_at FROM locks WHERE name = ?", [sql.text(name)])?
+    } catch { _ => fail Error.Sql { message: "lock read failed" } }
+    if existing is .Some(row) {
+        if row.holder != holder && row.expires_at > now {
+            fail Error.Locked { name: name.clone(), holder: row.holder }
+        }
+    }
+    try {
+        let _ = sql.exec(
+            "INSERT INTO locks(name, holder, acquired_at, expires_at) VALUES(?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
+            [sql.text(name), sql.text(holder), sql.text(now), sql.text(expires_at)],
+        )?
+    } catch { _ => fail Error.Sql { message: "lock write failed" } }
+}
+
+/// Release a lock only if `holder` matches.
+pub fn release_lock(name: str, holder: str) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec("DELETE FROM locks WHERE name = ? AND holder = ?", [sql.text(name), sql.text(holder)])?
+    } catch { _ => fail Error.Sql { message: "lock release failed" } }
+}
+
+pub fn break_lock(name: str) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec("DELETE FROM locks WHERE name = ?", [sql.text(name)])?
+    } catch { _ => fail Error.Sql { message: "lock break failed" } }
+}
+
+priv fn sql_opt(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
