@@ -1,0 +1,19 @@
+namespace stratus.cli
+
+/// Write `stratus.toml` and least-privilege policy files. Does not overwrite an existing config.
+pub fn write_init(cloud: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("stratus.toml")? { return }
+    let text = "[app]\nname = \"$name\"\ndefault_cloud = \"$cloud\"\nstage = \"prod\"\n\n[cloud.aws]\nregion = \"us-east-1\"\n\n[cloud.cloudflare]\naccount_id_env = \"CLOUDFLARE_ACCOUNT_ID\"\nworkers_subdomain = true\n\n[state]\nbackend = \"local\"\nprefix = \"stratus\"\n"
+    std.sys.write_text("stratus.toml", text)?
+    std.sys.Fs.make_dir_all(".stratus")?
+    std.sys.write_text(".stratus/aws-policy.json", aws_policy())?
+    std.sys.write_text(".stratus/cloudflare-token.txt", cf_policy())?
+}
+
+pub fn aws_policy() -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:CreateBucket\",\"s3:PutBucketPolicy\",\"s3:PutBucketPublicAccessBlock\",\"s3:PutEncryptionConfiguration\",\"s3:PutBucketTagging\",\"s3:PutObject\",\"s3:GetObject\",\"s3:DeleteObject\",\"s3:ListBucket\",\"cloudfront:CreateDistribution\",\"cloudfront:GetDistribution\",\"cloudfront:UpdateDistribution\",\"cloudfront:DeleteDistribution\",\"cloudfront:CreateOriginAccessControl\",\"iam:CreateRole\",\"iam:PutRolePolicy\",\"iam:GetRole\",\"iam:DeleteRole\",\"lambda:CreateFunction\",\"lambda:UpdateFunctionCode\",\"lambda:GetFunction\",\"lambda:DeleteFunction\",\"lambda:CreateFunctionUrlConfig\",\"lambda:AddPermission\",\"logs:DescribeLogGroups\"],\"Resource\":\"*\"}]}"
+}
+
+pub fn cf_policy() -> str {
+    "Cloudflare API token permissions: Account.Workers Scripts Edit, Account.Workers R2 Storage Edit, Zone.DNS Edit.\n"
+}

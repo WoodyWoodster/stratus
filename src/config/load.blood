@@ -1,0 +1,181 @@
+namespace stratus.config
+
+priv const ROOT_KEYS: [str; 8] = ["app", "build", "function", "env", "cloud", "state", "database", "queue"]
+priv const APP_KEYS: [str; 4] = ["name", "kind", "default_cloud", "stage"]
+priv const BUILD_KEYS: [str; 3] = ["command", "output", "spa"]
+priv const FUNCTION_KEYS: [str; 3] = ["entry", "runtime", "handler"]
+priv const CLOUD_KEYS: [str; 2] = ["aws", "cloudflare"]
+priv const AWS_KEYS: [str; 2] = ["region", "profile"]
+priv const CF_KEYS: [str; 2] = ["account_id_env", "workers_subdomain"]
+priv const STATE_KEYS: [str; 3] = ["backend", "bucket", "prefix"]
+priv const SECRET_KEYS: [str; 2] = ["from", "name"]
+
+/// Parse and validate `stratus.toml` text. Unknown keys are errors.
+pub fn parse(text: str) -> stratus.model.Config fails { Error, toml.Error } {
+    let doc = toml.parse(text)?
+    reject_unknown(doc, ROOT_KEYS, "")?
+    let app_tbl = require_table(doc, "app")?
+    reject_unknown(app_tbl, APP_KEYS, "app")?
+    let name = require_str(app_tbl, "name", "app.name")?
+    if name.is_empty() { fail fail_msg("app.name must not be empty") }
+    let kind = optional_kind(app_tbl)?
+    let default_cloud = optional_cloud(app_tbl, "default_cloud")? ?? stratus.model.Cloud.Aws
+    let stage = app_tbl.get_str("stage") ?? "prod"
+    if stage.is_empty() { fail fail_msg("app.stage must not be empty") }
+
+    let build = parse_build(doc)?
+    let function = parse_function(doc)?
+    let (env, secrets) = parse_env(doc)?
+    let aws = parse_aws(doc)?
+    let cloudflare = parse_cloudflare(doc)?
+    let state = parse_state(doc)?
+
+    if doc.get("database") is .Some(_) { fail fail_msg("database is reserved and not supported in v0") }
+    if doc.get("queue") is .Some(_) { fail fail_msg("queue is reserved and not supported in v0") }
+
+    stratus.model.Config {
+        app: stratus.model.App { name, kind, default_cloud, stage },
+        build,
+        function,
+        env,
+        secrets,
+        aws,
+        cloudflare,
+        state,
+    }
+}
+
+/// Load `stratus.toml` from disk.
+pub fn load(path: str) -> stratus.model.Config needs { std.sys.Fs } fails { Error, toml.Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse(text)?
+}
+
+priv fn parse_build(doc: toml.Value) -> stratus.model.Build fails { Error } {
+    let Option.Some(tbl) = doc.get_table("build") else { return stratus.model.Build {} }
+    reject_unknown(tbl, BUILD_KEYS, "build")?
+    stratus.model.Build {
+        command: tbl.get_str("command"),
+        output: tbl.get_str("output"),
+        spa: tbl.get_bool("spa") ?? false,
+    }
+}
+
+priv fn parse_function(doc: toml.Value) -> stratus.model.Function fails { Error } {
+    let Option.Some(tbl) = doc.get_table("function") else { return stratus.model.Function {} }
+    reject_unknown(tbl, FUNCTION_KEYS, "function")?
+    let runtime = tbl.get_str("runtime") ?? "node"
+    if runtime != "node" { fail fail_msg("function.runtime must be \"node\" in v0") }
+    stratus.model.Function {
+        entry: tbl.get_str("entry"),
+        runtime,
+        handler: tbl.get_str("handler"),
+    }
+}
+
+priv fn parse_env(doc: toml.Value) -> (Vec<(str, str)>, Vec<(str, stratus.model.SecretRef)>) fails { Error } {
+    let Option.Some(tbl) = doc.get_table("env") else { return ([], []) }
+    let entries = table_entries(tbl)?
+    let env: Vec<(str, str)> = []
+    let secrets: Vec<(str, stratus.model.SecretRef)> = []
+    for e in entries {
+        if e.key == "secrets" {
+            let secret_entries = table_entries(e.value)?
+            for s in secret_entries {
+                reject_unknown(s.value, SECRET_KEYS, "env.secrets.${s.key}")?
+                let from = require_str(s.value, "from", "env.secrets.${s.key}.from")?
+                if from != "env" { fail fail_msg("env.secrets.${s.key}.from must be \"env\" in v0") }
+                let name = require_str(s.value, "name", "env.secrets.${s.key}.name")?
+                secrets.push((s.key.clone(), stratus.model.SecretRef { from, name }))
+            }
+        } else {
+            let toml.Value.Str { v } = e.value else { fail fail_msg("env.${e.key} must be a string") }
+            env.push((e.key.clone(), v.clone()))
+        }
+    }
+    (env, secrets)
+}
+
+priv fn parse_aws(doc: toml.Value) -> stratus.model.AwsCloud fails { Error } {
+    let Option.Some(cloud) = doc.get_table("cloud") else { return stratus.model.AwsCloud {} }
+    reject_unknown(cloud, CLOUD_KEYS, "cloud")?
+    let Option.Some(tbl) = cloud.get_table("aws") else { return stratus.model.AwsCloud {} }
+    reject_unknown(tbl, AWS_KEYS, "cloud.aws")?
+    stratus.model.AwsCloud {
+        r#region: tbl.get_str("region") ?? "us-east-1",
+        profile: tbl.get_str("profile"),
+    }
+}
+
+priv fn parse_cloudflare(doc: toml.Value) -> stratus.model.CloudflareCloud fails { Error } {
+    let Option.Some(cloud) = doc.get_table("cloud") else { return stratus.model.CloudflareCloud {} }
+    reject_unknown(cloud, CLOUD_KEYS, "cloud")?
+    let Option.Some(tbl) = cloud.get_table("cloudflare") else { return stratus.model.CloudflareCloud {} }
+    reject_unknown(tbl, CF_KEYS, "cloud.cloudflare")?
+    stratus.model.CloudflareCloud {
+        account_id_env: tbl.get_str("account_id_env") ?? "CLOUDFLARE_ACCOUNT_ID",
+        workers_subdomain: tbl.get_bool("workers_subdomain") ?? true,
+    }
+}
+
+priv fn parse_state(doc: toml.Value) -> stratus.model.StateCfg fails { Error } {
+    let Option.Some(tbl) = doc.get_table("state") else { return stratus.model.StateCfg {} }
+    reject_unknown(tbl, STATE_KEYS, "state")?
+    let backend = tbl.get_str("backend") ?? "local"
+    if backend != "local" && backend != "s3" && backend != "r2" {
+        fail fail_msg("state.backend must be local, s3, or r2")
+    }
+    stratus.model.StateCfg {
+        backend,
+        bucket: tbl.get_str("bucket"),
+        prefix: tbl.get_str("prefix") ?? "stratus",
+    }
+}
+
+priv fn optional_kind(app: toml.Value) -> Option<stratus.model.Kind> fails { Error } {
+    let Option.Some(text) = app.get_str("kind") else { return .None }
+    let Option.Some(kind) = stratus.model.Kind.parse(text) else {
+        fail fail_msg("app.kind must be static_site, function, or container_service")
+    }
+    .Some(kind)
+}
+
+priv fn optional_cloud(tbl: toml.Value, key: str) -> Option<stratus.model.Cloud> fails { Error } {
+    let Option.Some(text) = tbl.get_str(key) else { return .None }
+    let Option.Some(cloud) = stratus.model.Cloud.parse(text) else {
+        fail fail_msg("$key must be aws or cloudflare")
+    }
+    .Some(cloud)
+}
+
+priv fn require_table(doc: toml.Value, key: str) -> toml.Value fails { Error } {
+    let Option.Some(tbl) = doc.get_table(key) else { fail fail_msg("missing [$key] table") }
+    tbl
+}
+
+priv fn require_str(tbl: toml.Value, key: str, path: str) -> str fails { Error } {
+    let Option.Some(v) = tbl.get_str(key) else { fail fail_msg("missing $path") }
+    v
+}
+
+priv fn table_entries(v: toml.Value) -> Vec<toml.Entry> fails { Error } {
+    let toml.Value.Table { entries } = v else { fail fail_msg("expected a table") }
+    entries.clone()
+}
+
+priv fn key_allowed(allowed: [str], key: str) -> bool {
+    for a in allowed {
+        if a == key { return true }
+    }
+    false
+}
+
+priv fn reject_unknown(tbl: toml.Value, allowed: [str], prefix: str) -> () fails { Error } {
+    let entries = table_entries(tbl)?
+    for e in entries {
+        if !key_allowed(allowed, e.key) {
+            let path = if prefix.is_empty() { e.key.clone() } else { "$prefix.${e.key}" }
+            fail fail_msg("unknown key $path")
+        }
+    }
+}

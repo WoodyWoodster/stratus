@@ -1,0 +1,43 @@
+namespace stratus.provider.cloudflare
+
+test "parses a successful Cloudflare envelope" {
+    let body = "{\"success\":true,\"errors\":[],\"result\":{\"id\":\"abc\",\"jwt\":\"tok\"}}"
+    assert envelope_ok(body)
+    assert result_str(body, "id") is .Some("abc")
+}
+
+test "reads the first Cloudflare error message" {
+    let body = "{\"success\":false,\"errors\":[{\"code\":10000,\"message\":\"Authentication error\"}],\"result\":null}"
+    assert !envelope_ok(body)
+    assert envelope_error(body) == "Authentication error"
+}
+
+test "asset hash is 32 hex characters" {
+    let h = asset_hash("hello")
+    assert h.len() == 32
+}
+
+test "worker create posts a multipart script" {
+    provide { std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("CLOUDFLARE_API_TOKEN", "tok")
+        std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/index.js", "export default { async fetch() { return new Response(\"hello from entry\") } }\n")?
+        http.ClientStubCtrl.on(.Put, .Url { url: "https://api.cloudflare.com/client/v4/accounts/acct/workers/scripts/api-prod" }, 200, "{\"success\":true,\"errors\":[],\"result\":{\"id\":\"api-prod\"}}")
+        let d = stratus.provider.Desired {
+            addr: stratus.provider.ResourceAddr { provider: "cloudflare", type_name: "cloudflare.worker", name: "app" },
+            inputs: stratus.provider.aws.obj([
+                ("script", "api-prod"),
+                ("account_env", "CLOUDFLARE_ACCOUNT_ID"),
+                ("dir", ""),
+                ("entry", "src/index.js"),
+            ]),
+            depends_on: [],
+        }
+        provide { stratus.provider.Provider.Cloudflare } {
+            let observed = stratus.provider.Provider.create(d)?
+            assert observed.remote_id == "api-prod"
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

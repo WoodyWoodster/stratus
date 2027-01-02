@@ -1,0 +1,25 @@
+namespace stratus.provider.aws
+
+test "loads static keys from the environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+        std.sys.Env.Test.set("AWS_SESSION_TOKEN", "tok")
+        std.sys.Env.Test.set("AWS_REGION", "us-west-2")
+        let loaded = load("default", "us-east-1")?
+        assert loaded.credentials.access_key_id == "AKIDEXAMPLE"
+        assert loaded.r#region == "us-west-2"
+        assert loaded.credentials.session_token is .Some(_)
+    }
+}
+
+test "loads static keys from a shared credentials file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me/.aws")?
+        std.sys.write_text("/home/me/.aws/credentials", "[default]\naws_access_key_id = AKIDFILE\naws_secret_access_key = filesecret\nregion = eu-west-1\n")?
+        let loaded = load("default", "us-east-1")?
+        assert loaded.credentials.access_key_id == "AKIDFILE"
+        assert loaded.r#region == "eu-west-1"
+    }
+}

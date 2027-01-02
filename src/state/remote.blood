@@ -1,0 +1,65 @@
+namespace stratus.state
+
+@derive(std.Eq, std.Show)
+pub struct RemoteError {
+    pub message: str,
+}
+
+@derive(std.Json)
+struct Snapshot {
+    schema: str,
+    serial: i64,
+    resources: Vec<ResourceRow>,
+}
+
+/// JSON snapshot stored at `<prefix>/<app>/<stage>/state.json`.
+pub fn snapshot_json() -> str needs { sql.Db } fails { Error } {
+    let rows = list_resources()?
+    let serial_now = serial()?
+    std.json.encode(Snapshot { schema: "stratus.state.v1", serial: serial_now, resources: rows.clone() })
+}
+
+pub fn object_key(prefix: str, app: str, stage: str, name: str) -> str {
+    "$prefix/$app/$stage/$name"
+}
+
+/// Upload the local snapshot. `host` is the S3 or R2 virtual host.
+pub fn push(host: str, bucket_region: str, key: str, body: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    let path = "/$key"
+    let _ = stratus.provider.aws.call("PUT", "https://$host$path", host, path, [], body, "s3", .Single, "default", bucket_region) catch {
+        e => fail RemoteError { message: e.message.clone() },
+    }
+}
+
+pub fn pull(host: str, bucket_region: str, key: str) -> str needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    let path = "/$key"
+    let reply = stratus.provider.aws.call("GET", "https://$host$path", host, path, [], "", "s3", .Single, "default", bucket_region) catch {
+        e => fail RemoteError { message: e.message.clone() },
+    }
+    reply.body.clone()
+}
+
+/// Create the lock object only if it does not exist.
+pub fn lock(host: str, bucket_region: str, key: str, holder: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    let path = "/$key"
+    let body = "{\"holder\":\"$holder\"}"
+    let _ = stratus.provider.aws.call_with("PUT", "https://$host$path", host, path, [], body, "s3", .Single, "default", bucket_region, [("if-none-match", "*")]) catch {
+        e => fail RemoteError { message: e.message.clone() },
+    }
+}
+
+pub fn unlock(host: str, bucket_region: str, key: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    let path = "/$key"
+    let _ = stratus.provider.aws.call("DELETE", "https://$host$path", host, path, [], "", "s3", .Single, "default", bucket_region) catch {
+        e => fail RemoteError { message: e.message.clone() },
+    }
+}
+
+pub fn s3_host(bucket: str, aws_region: str) -> str {
+    "$bucket.s3.$aws_region.amazonaws.com"
+}
+
+/// R2 S3-compatible endpoint. Signing region is `auto`.
+pub fn r2_host(account_id: str) -> str {
+    "$account_id.r2.cloudflarestorage.com"
+}

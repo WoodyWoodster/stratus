@@ -1,0 +1,68 @@
+namespace stratus.graph
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Node {
+    pub addr: str,
+    pub depends_on: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Cycle { path: Vec<str> },
+    Missing { addr: str, depends_on: str },
+    Duplicate { addr: str },
+}
+
+/// Topologically sort `nodes`. Independent nodes keep input order.
+pub fn sort(nodes: Vec<Node>) -> Vec<str> fails { Error } {
+    let index = Map.new<str, u64>()
+    for i in 0..nodes.len() {
+        let addr = nodes[i].addr.clone()
+        if index.contains(addr) { fail Error.Duplicate { addr } }
+        index.insert(addr, i)
+    }
+    for n in nodes {
+        for d in n.depends_on {
+            if !index.contains(d) { fail Error.Missing { addr: n.addr.clone(), depends_on: d.clone() } }
+        }
+    }
+
+    let remaining = Map.new<str, u64>()
+    let dependents = Map.new<str, Vec<str>>()
+    for n in nodes {
+        remaining.insert(n.addr.clone(), n.depends_on.len())
+        for d in n.depends_on {
+            let list = dependents.lookup(d) ?? []
+            list.push(n.addr.clone())
+            dependents.insert(d.clone(), list)
+        }
+    }
+
+    let ready: Vec<str> = []
+    for n in nodes {
+        if (remaining.lookup(n.addr) ?? 1) == 0 { ready.push(n.addr.clone()) }
+    }
+
+    let order = loop (ready: Vec<str> = ready, remaining: Map<str, u64> = remaining, order: Vec<str> = []) {
+        if ready.is_empty() { break order }
+        let addr = ready[0].clone()
+        let next_ready = ready.slice(1, ready.len())
+        order.push(addr.clone())
+        let kids = dependents.lookup(addr) ?? []
+        for kid in kids {
+            let left = (remaining.lookup(kid) ?? 1) - 1
+            remaining.insert(kid.clone(), left)
+            if left == 0 { next_ready.push(kid.clone()) }
+        }
+        continue(next_ready, remaining, order)
+    }
+
+    if order.len() != nodes.len() {
+        let path: Vec<str> = []
+        for n in nodes {
+            if !order.contains(n.addr) { path.push(n.addr.clone()) }
+        }
+        fail Error.Cycle { path }
+    }
+    order
+}

@@ -1,0 +1,52 @@
+namespace stratus.engine
+
+pub const TAG_MANAGED: str = "stratus:managed-by"
+pub const TAG_APP: str = "stratus:app"
+pub const TAG_STAGE: str = "stratus:stage"
+
+@derive(std.Eq, std.Show)
+pub struct DestroyError {
+    pub message: str,
+}
+
+/// Destroy refuses resources that are not in state or lack matching ownership tags.
+pub fn destroy(app: str, stage: str, state: Vec<stratus.state.ResourceRow>) -> () needs { stratus.provider.Provider, sql.Db } fails { DestroyError, stratus.provider.ProviderError } {
+    let i = state.len()
+    while i > 0 {
+        i -= 1
+        let row = state[i].clone()
+        if !owned(row, app, stage) {
+            fail DestroyError { message: "refusing to destroy untagged or foreign resource ${row.addr}" }
+        }
+        let observed = stratus.provider.Observed {
+            addr: stratus.provider.ResourceAddr { provider: row.provider.clone(), type_name: row.type_name.clone(), name: destroy_last_seg(row.addr) },
+            remote_id: row.remote_id.clone(),
+            attrs: destroy_parse_attrs(row.attrs_json),
+        }
+        stratus.provider.Provider.delete(observed)?
+        stratus.state.delete_resource(row.addr) catch { _ => fail DestroyError { message: "state delete failed" } }
+    }
+}
+
+pub fn owned(row: stratus.state.ResourceRow, app: str, stage: str) -> bool {
+    let attrs = destroy_parse_attrs(row.attrs_json)
+    tag_is(attrs, TAG_MANAGED, "stratus") && tag_is(attrs, TAG_APP, app) && tag_is(attrs, TAG_STAGE, stage)
+}
+
+priv fn tag_is(attrs: std.json.Value, key: str, want: str) -> bool {
+    let Option.Some(v) = attrs.get_view(key) else { return false }
+    match v.as_str() {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+priv fn destroy_parse_attrs(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    parsed ?? .Null
+}
+
+priv fn destroy_last_seg(addr: str) -> str {
+    let parts = addr.split(".")
+    if parts.len() == 0 { addr.clone() } else { parts[parts.len() - 1].clone() }
+}

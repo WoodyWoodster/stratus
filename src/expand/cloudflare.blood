@@ -1,0 +1,77 @@
+namespace stratus.expand
+
+pub fn cloudflare(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { std.sys.Fs } {
+    let kind = cfg.app.kind ?? stratus.model.Kind.StaticSite
+    let script = "${cfg.app.name}-${cfg.app.stage}"
+    let worker = cf_addr("cloudflare.worker", "app")
+    let sub = cf_addr("cloudflare.worker_subdomain", "app")
+    let dir = if kind is .StaticSite { (cfg.build.output ?? "dist").clone() } else { "" }
+    let entry = (cfg.function.entry ?? "").clone()
+    // Content hash so a changed asset or entry file shows up as an update.
+    let content = if kind is .StaticSite { cf_dir_hash(dir) } else { cf_file_hash(entry) }
+    [
+        cf_desired(worker.clone(), stratus.provider.aws.obj([
+            ("script", script.clone()),
+            ("account_env", cfg.cloudflare.account_id_env.clone()),
+            ("dir", dir),
+            ("entry", entry),
+            ("content_sha256", content),
+            ("stratus:managed-by", "stratus"),
+            ("stratus:app", cfg.app.name.clone()),
+            ("stratus:stage", cfg.app.stage.clone()),
+        ]), []),
+        cf_desired(sub, stratus.provider.aws.obj([
+            ("script", script.clone()),
+            ("account_env", cfg.cloudflare.account_id_env.clone()),
+            ("stratus:managed-by", "stratus"),
+            ("stratus:app", cfg.app.name.clone()),
+            ("stratus:stage", cfg.app.stage.clone()),
+        ]), [worker.clone()]),
+    ]
+}
+
+priv fn cf_file_hash(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let bytes: Option<[u8]> = try std.sys.Fs.read(path)
+    let Option.Some(b) = bytes else { return "" }
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+/// Hash of every file under `dir`: sorted relative path plus file SHA-256, hashed together.
+priv fn cf_dir_hash(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let files = cf_list_files(dir)
+    let sorted = files
+    sorted.sort()
+    let acc = std.bytes.Bytes.new()
+    for f in sorted {
+        let bytes: Option<[u8]> = try std.sys.Fs.read(f)
+        let Option.Some(b) = bytes else { continue }
+        let rel = if f.starts_with(dir) && f.len() > dir.len() + 1 { f[dir.len() + 1..f.len()].clone() } else { f.clone() }
+        acc.push_bytes(std.bytes.of_str("$rel\0${std.enc.hex_32(std.crypto.sha256(b))}\n"))
+    }
+    std.enc.hex_32(std.crypto.sha256(acc.into_vec()))
+}
+
+priv fn cf_list_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let Option.Some(list) = entries else { return out }
+    for e in list {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .File { out.push(path) }
+        else if e.kind is .Dir {
+            let nested = cf_list_files(path)
+            for n in nested { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn cf_addr(type_name: str, name: str) -> stratus.provider.ResourceAddr {
+    stratus.provider.ResourceAddr { provider: "cloudflare", type_name: type_name.clone(), name: name.clone() }
+}
+
+priv fn cf_desired(addr: stratus.provider.ResourceAddr, inputs: std.json.Value, depends_on: Vec<stratus.provider.ResourceAddr>) -> stratus.provider.Desired {
+    stratus.provider.Desired { addr: addr.clone(), inputs: inputs.clone(), depends_on: depends_on.clone() }
+}

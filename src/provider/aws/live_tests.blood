@@ -1,0 +1,42 @@
+namespace stratus.provider.aws
+
+test "classifies AWS throttling and auth errors" {
+    let auth = classify(403, "<Error><Code>AccessDenied</Code><Message>no</Message></Error>", .None)
+    assert auth.kind is .Auth
+    let retry = classify(503, "<Error><Code>SlowDown</Code><Message>slow</Message></Error>", .Some(2))
+    assert retry.kind is .Retryable
+    assert retry.retry_after_ms is .Some(2000)
+    let missing = classify(404, "<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>", .None)
+    assert missing.kind is .NotFound
+}
+
+test "reads an XML tag from an S3 error body" {
+    let body = "<Error><Code>NoSuchBucket</Code><Message>missing</Message></Error>"
+    assert tag_text(body, "Code") is .Some("NoSuchBucket")
+}
+
+test "create bucket sends signed S3 calls" {
+    provide { crypto.Unaudited, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+        http.ClientStubCtrl.on_put("/", 200, "")
+        let inputs = obj([
+            ("bucket", "shop-prod-site"),
+            ("region", "us-east-1"),
+            ("app", "shop"),
+            ("stage", "prod"),
+        ])
+        let d = stratus.provider.Desired {
+            addr: stratus.provider.ResourceAddr { provider: "aws", type_name: "aws.s3.bucket", name: "site" },
+            inputs,
+            depends_on: [],
+        }
+        provide { stratus.provider.Provider.Aws } {
+            let observed = stratus.provider.Provider.create(d)?
+            assert observed.remote_id == "shop-prod-site"
+        }
+        assert http.ClientStubCtrl.request_count() >= 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].method is .Put
+    }
+}

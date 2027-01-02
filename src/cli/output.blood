@@ -1,0 +1,36 @@
+namespace stratus.cli
+
+/// Write `text` to stdout. Callers pass a trailing newline when they want a line.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+/// Write a human diagnostic to stderr.
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// One JSON document on stdout, as required when `--json` is set.
+pub fn write_json(value: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = value.encode()
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+/// JSON error object used by every command when `--json` is set.
+pub fn error_json(code: u8, message: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", .Bool { value: false })
+    obj.push("code", std.json.Value.from_u64(code.to_u64()))
+    obj.push("error", .Str { value: message.clone() })
+    obj.finish()
+}
+
+/// JSON success stub used until a command is implemented.
+pub fn not_implemented_json(command: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", .Bool { value: false })
+    obj.push("code", std.json.Value.from_u64(GENERIC.to_u64()))
+    obj.push("error", .Str { value: "$command is not implemented yet" })
+    obj.finish()
+}

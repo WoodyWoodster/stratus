@@ -1,0 +1,98 @@
+namespace stratus.provider.aws
+
+/// Suite-compatible SigV4. Unlike `s3.sigv4`, this does not inject
+/// `x-amz-content-sha256`, matching AWS's published test suite.
+pub fn authorization(
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    payload: [u8],
+    access_key: str,
+    secret: str,
+    aws_region: str,
+    service: str,
+    amz_date: str,
+) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let date = amz_date[0..8].clone()
+    let canonical = canonical_request(method, path, query, headers, payload)
+    let scope = "$date/$aws_region/$service/aws4_request"
+    let hashed = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))
+    let sts = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$hashed"
+    let key = signing_key(secret, date, aws_region, service)?
+    let sig = std.enc.hex_32(crypto.hmac.sha256(key, std.bytes.of_str(sts))?)
+    let signed = signed_headers(headers)
+    "AWS4-HMAC-SHA256 Credential=$access_key/$scope, SignedHeaders=$signed, Signature=$sig"
+}
+
+priv fn canonical_request(method: str, path: str, query: str, headers: Vec<(str, str)>, payload: [u8]) -> str {
+    let canon_headers = canonical_headers(headers)
+    let signed = signed_headers(headers)
+    let payload_hash = std.enc.hex_32(std.crypto.sha256(payload))
+    "$method\n$path\n${canonical_query(query)}\n$canon_headers\n$signed\n$payload_hash"
+}
+
+priv fn canonical_headers(headers: Vec<(str, str)>) -> str {
+    let items = headers.clone()
+    items.sort_by { (a: (str, str), b: (str, str)) -> Ordering => lower(a.0).cmp(lower(b.0)) }
+    let out = ""
+    for h in items {
+        out.push("${lower(h.0)}:${trim_value(h.1)}\n")
+    }
+    out
+}
+
+priv fn signed_headers(headers: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for h in headers { names.push(lower(h.0)) }
+    names.sort()
+    std.text.join(names, ";")
+}
+
+priv fn canonical_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let pairs: Vec<(str, str)> = []
+    for part in query.split("&") {
+        let kv = part.split("=")
+        let k = if kv.len() > 0 { kv[0].clone() } else { "" }
+        let v = if kv.len() > 1 { kv[1].clone() } else { "" }
+        pairs.push((k, v))
+    }
+    pairs.sort_by { (a: (str, str), b: (str, str)) -> Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    let encoded: Vec<str> = []
+    for p in pairs { encoded.push("${p.0}=${p.1}") }
+    std.text.join(encoded, "&")
+}
+
+priv fn signing_key(secret: str, date: str, aws_region: str, service: str) -> [u8; 32] needs { crypto.Crypto } fails { crypto.Error } {
+    let k_date = crypto.hmac.sha256(std.bytes.of_str("AWS4$secret"), std.bytes.of_str(date))?
+    let k_region = crypto.hmac.sha256(k_date, std.bytes.of_str(aws_region))?
+    let k_service = crypto.hmac.sha256(k_region, std.bytes.of_str(service))?
+    crypto.hmac.sha256(k_service, std.bytes.of_str("aws4_request"))?
+}
+
+priv fn lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn trim_value(s: str) -> str {
+    let t = s.trim()
+    // Collapse internal runs of spaces.
+    let out = ""
+    let prev_space = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' {
+            if !prev_space { out.push(" ") }
+            prev_space = true
+        } else {
+            // append byte as char - only ASCII in suite
+            let ch = t[i..i+1].clone()
+            out.push(ch)
+            prev_space = false
+        }
+    }
+    out
+}

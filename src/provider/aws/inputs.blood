@@ -1,0 +1,21 @@
+namespace stratus.provider.aws
+
+pub fn str_field(v: std.json.Value, key: str) -> str {
+    let Option.Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+pub fn bool_field(v: std.json.Value, key: str) -> bool {
+    let Option.Some(found) = v.get_view(key) else { return false }
+    found.as_bool() ?? false
+}
+
+pub fn obj(pairs: Vec<(str, str)>) -> std.json.Value {
+    let b = std.json.object()
+    for p in pairs { b.push(p.0, .Str { value: p.1.clone() }) }
+    b.finish()
+}
+
+pub fn tags_xml(app: str, stage: str) -> str {
+    "<Tagging><TagSet><Tag><Key>stratus:managed-by</Key><Value>stratus</Value></Tag><Tag><Key>stratus:app</Key><Value>$app</Value></Tag><Tag><Key>stratus:stage</Key><Value>$stage</Value></Tag></TagSet></Tagging>"
+}

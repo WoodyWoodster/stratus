@@ -1,0 +1,157 @@
+namespace stratus.detect
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Candidate {
+    pub kind: str,
+    pub framework: str,
+    pub output: str,
+    pub reason: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Report {
+    pub kind: str,
+    pub framework: str,
+    pub output: str,
+    pub reasons: Vec<str>,
+    pub unsupported: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Ambiguous { candidates: Vec<Candidate> },
+    Unsupported { report: Report },
+    Io { message: str },
+}
+
+/// Inspect `root` and return the detected app kind.
+pub fn run(root: str) -> Report needs { std.sys.Fs } fails { Error } {
+    let candidates = scan(root)?
+    if candidates.len() == 0 {
+        fail Error.Io { message: "no recognizable app in $root" }
+    }
+    if candidates.len() > 1 {
+        fail Error.Ambiguous { candidates }
+    }
+    let c = candidates[0].clone()
+    let report = Report {
+        kind: c.kind.clone(),
+        framework: c.framework.clone(),
+        output: c.output.clone(),
+        reasons: [c.reason.clone()],
+        unsupported: c.kind == "container_service" || c.kind == "unsupported",
+    }
+    if report.unsupported { fail Error.Unsupported { report } }
+    report
+}
+
+priv fn scan(root: str) -> Vec<Candidate> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Candidate> = []
+    if exists(join(root, "wrangler.toml"))? || exists(join(root, "wrangler.json"))? {
+        if wrangler_has_entry(root)? {
+            out.push(Candidate {
+                kind: "function",
+                framework: "cloudflare-worker",
+                output: "",
+                reason: "wrangler config with a Worker entry",
+            })
+        }
+    }
+    if exists(join(root, "package.json"))? {
+        let pkg = read(join(root, "package.json"))?
+        if is_next(pkg) {
+            if next_is_export(root)? {
+                out.push(Candidate {
+                    kind: "static_site",
+                    framework: "next-export",
+                    output: "out",
+                    reason: "Next.js with output export",
+                })
+            } else {
+                out.push(Candidate {
+                    kind: "unsupported",
+                    framework: "next-server",
+                    output: "",
+                    reason: "Next.js server output is out of scope for v0",
+                })
+            }
+        } else if has_vite(pkg) && !has_server_framework(pkg) {
+            out.push(Candidate {
+                kind: "static_site",
+                framework: "vite",
+                output: "dist",
+                reason: "package.json depends on vite and no server framework",
+            })
+        }
+    }
+    if exists(join(root, "index.html"))? {
+        out.push(Candidate {
+            kind: "static_site",
+            framework: "plain-html",
+            output: ".",
+            reason: "plain index.html",
+        })
+    }
+    if exists(join(root, "Dockerfile"))? {
+        out.push(Candidate {
+            kind: "container_service",
+            framework: "docker",
+            output: "",
+            reason: "Dockerfile: container_service is modeled, not supported in v0",
+        })
+    }
+    out
+}
+
+priv fn wrangler_has_entry(root: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if exists(join(root, "wrangler.toml"))? {
+        let text = read(join(root, "wrangler.toml"))?
+        return text.contains("main")
+    }
+    if exists(join(root, "wrangler.json"))? {
+        let text = read(join(root, "wrangler.json"))?
+        return text.contains("\"main\"")
+    }
+    false
+}
+
+priv fn next_is_export(root: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let names = ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"]
+    for name in names {
+        let path = join(root, name)
+        if exists(path)? {
+            let text = read(path)?
+            if text.contains("output") && (text.contains("export") || text.contains("'export'") || text.contains("\"export\"")) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_next(pkg: str) -> bool {
+    pkg.contains("\"next\"")
+}
+
+priv fn has_vite(pkg: str) -> bool {
+    pkg.contains("\"vite\"")
+}
+
+priv fn has_server_framework(pkg: str) -> bool {
+    pkg.contains("\"express\"") || pkg.contains("\"fastify\"") || pkg.contains("\"koa\"") || pkg.contains("\"next\"")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail Error.Io { message: "could not stat $path" } }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { message: "could not read $path" },
+        std.Malformed { .. } => fail Error.Io { message: "$path is not valid UTF-8" },
+    }
+}
+
+priv fn join(root: str, name: str) -> str {
+    if root == "." || root.is_empty() { name.clone() } else { std.path.join(root, name) }
+}

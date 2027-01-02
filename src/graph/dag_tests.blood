@@ -1,0 +1,39 @@
+namespace stratus.graph
+
+test "sorts a linear chain" {
+    let nodes = [
+        Node { addr: "c", depends_on: ["b"] },
+        Node { addr: "a", depends_on: [] },
+        Node { addr: "b", depends_on: ["a"] },
+    ]
+    let order = sort(nodes.to_vec())?
+    assert order.len() == 3
+    assert order[0] == "a"
+    assert order[1] == "b"
+    assert order[2] == "c"
+}
+
+test "independent nodes keep input order" {
+    let nodes = [
+        Node { addr: "b", depends_on: [] },
+        Node { addr: "a", depends_on: [] },
+    ]
+    let order = sort(nodes.to_vec())?
+    assert order[0] == "b"
+    assert order[1] == "a"
+}
+
+test "rejects a cycle" {
+    let nodes = [
+        Node { addr: "a", depends_on: ["b"] },
+        Node { addr: "b", depends_on: ["a"] },
+    ]
+    let failed = try sort(nodes.to_vec())
+    assert failed is .Err(Error.Cycle { .. })
+}
+
+test "rejects a missing dependency" {
+    let nodes = [Node { addr: "a", depends_on: ["missing"] }]
+    let failed = try sort(nodes.to_vec())
+    assert failed is .Err(Error.Missing { .. })
+}

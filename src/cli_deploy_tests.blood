@@ -1,0 +1,48 @@
+namespace stratus
+
+
+test "cli deploy applies the expanded resources through the memory provider" {
+    provide { std.sys.Host, crypto.Unaudited, http.Client.Stub(.empty()), sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.provider.install_memory()?
+        let args = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--yes"].to_vec())?
+        let code = run(args)
+        assert code == stratus.cli.OK
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 5
+        for row in rows {
+            assert row.status == "done"
+            assert row.remote_id.len() > 0
+        }
+        // A second deploy is a no-op and still succeeds.
+        let again = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--yes"].to_vec())?
+        assert run(again) == stratus.cli.OK
+        let rows2 = stratus.state.list_resources()?
+        assert rows2.len() == 5
+    }
+}
+
+test "cli deploy --cloud cloudflare overrides app.default_cloud" {
+    provide { std.sys.Host, crypto.Unaudited, http.Client.Stub(.empty()), sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.provider.install_memory()?
+        let args = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--cloud", "cloudflare", "--yes"].to_vec())?
+        assert run(args) == stratus.cli.OK
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 2
+        for row in rows {
+            assert row.provider == "cloudflare"
+            assert row.status == "done"
+        }
+    }
+}
+
+test "cli destroy --json still requires --yes" {
+    provide { std.sys.Host, crypto.Unaudited, http.Client.Stub(.empty()), sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.provider.install_memory()?
+        let deploy = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "deploy", "--yes"].to_vec())?
+        assert run(deploy) == stratus.cli.OK
+        let no_yes = cli.parse<stratus.cli.Cli>(["--json", "--config", "testdata/apps/plain-html/stratus.toml", "destroy"].to_vec())?
+        assert run(no_yes) == stratus.cli.USAGE
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 5
+    }
+}

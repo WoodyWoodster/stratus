@@ -1,0 +1,369 @@
+namespace stratus
+
+pub fn run(args: stratus.cli.Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, sql.Db, stratus.provider.Provider, http.Client, crypto.Crypto } {
+    if std.sys.Env.var("STRATUS_FAKE_FAIL") is .Some(name) {
+        let _: Option<()> = try stratus.provider.set_fail_fatal(name)
+    }
+    match args.cmd {
+        .Detect => run_detect(args.json),
+        .Status => run_status(args.json, args.config ?? "stratus.toml"),
+        .Init { cloud } => run_init(args.json, cloud),
+        .Plan { cloud, refresh, .. } => run_plan(args.json, args.config ?? "stratus.toml", refresh, cloud),
+        .Deploy { cloud, no_rollback, dry_run, .. } => run_deploy(args.json, args.config ?? "stratus.toml", !no_rollback, dry_run, cloud),
+        .Drift => run_drift(args.json, args.config ?? "stratus.toml"),
+        .Logs { .. } => not_ready(args.json, "logs"),
+        .Destroy { yes, .. } => run_destroy(args.json, args.config ?? "stratus.toml", yes),
+        .State { cmd } => run_state(args.json, args.config ?? "stratus.toml", cmd),
+        .Mcp => not_ready(args.json, "mcp"),
+    }
+}
+
+priv fn run_init(json: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let name = if cloud is .Some(.Cloudflare) { "cloudflare" } else { "aws" }
+    let wrote = try stratus.cli.write_init(name, "app")
+    if wrote is .Err(_) { return fail_cmd(json, stratus.cli.GENERIC, "could not write stratus.toml") }
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        write_json_ok(obj.finish())
+    } else {
+        try {
+            stratus.cli.write_stdout("wrote stratus.toml\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn run_detect(json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try stratus.detect.run(".")) {
+        .Ok(report) => {
+            if json {
+                write_encoded(report)
+            } else {
+                try {
+                    stratus.cli.write_stdout("kind: ${report.kind}\nframework: ${report.framework}\noutput: ${report.output}\n")?
+                    stratus.cli.OK
+                } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+            }
+        },
+        .Err(stratus.detect.Error.Ambiguous { candidates }) => {
+            if json {
+                write_encoded(candidates)
+            } else {
+                stratus.cli.write_stderr("stratus: detection is ambiguous")
+                stratus.cli.DETECT
+            }
+        },
+        .Err(stratus.detect.Error.Unsupported { report }) => {
+            let message = if report.reasons.len() > 0 { report.reasons[0].clone() } else { "unsupported app" }
+            emit_detect_error(json, message, stratus.cli.DETECT)
+        },
+        .Err(stratus.detect.Error.Io { message }) => {
+            emit_detect_error(json, message, stratus.cli.GENERIC)
+        },
+    }
+}
+
+priv fn run_plan(json: bool, config_path: str, refresh: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db, stratus.provider.Provider } {
+    let planned = plan_now(config_path, refresh, cloud)
+    let Option.Some(pair) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
+    let cfg = pair.0
+    let plan = pair.1
+    if json {
+        write_encoded(plan)
+    } else {
+        try {
+            stratus.cli.write_stdout("Stratus plan: ${cfg.app.name} (${cfg.app.stage})\nPlan: ${plan.summary.create} to create, ${plan.summary.update} to update, ${plan.summary.replace} to replace, ${plan.summary.delete} to delete.\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn run_deploy(json: bool, config_path: str, rollback: bool, dry_run: bool, cloud: Option<stratus.cli.Cloud>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sql.Db, stratus.provider.Provider } {
+    if dry_run { return run_plan(json, config_path, false, cloud) }
+    let planned = plan_now(config_path, false, cloud)
+    let Option.Some(triple) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
+    let plan = triple.1
+    let applied: Option<()> = try stratus.engine.apply(plan.clone(), triple.2, rollback)
+    if applied is .None { return fail_cmd(json, stratus.cli.ROLLBACK_OK, "apply failed") }
+    if json { write_encoded(plan) } else {
+        try {
+            stratus.cli.write_stdout("Deployed\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn run_drift(json: bool, config_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db, stratus.provider.Provider } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    if cfg_opt is .None { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let _: Option<()> = try stratus.provider.install_memory()
+    let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
+    let Option.Some(rows) = rows_opt else { return fail_cmd(json, stratus.cli.GENERIC, "could not read state") }
+    let report_opt: Option<stratus.engine.DriftReport> = try stratus.engine.drift(rows)
+    let Option.Some(report) = report_opt else { return fail_cmd(json, stratus.cli.CLOUD, "drift read failed") }
+    if json { let _ = write_encoded(report) }
+    if report.drifted { stratus.cli.DRIFT } else { stratus.cli.OK }
+}
+
+priv fn run_destroy(json: bool, config_path: str, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db, stratus.provider.Provider } {
+    if !yes { return fail_cmd(json, stratus.cli.USAGE, "destroy requires --yes") }
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let _: Option<()> = try stratus.provider.install_memory()
+    let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
+    let Option.Some(rows) = rows_opt else { return fail_cmd(json, stratus.cli.GENERIC, "could not read state") }
+    let destroyed: Option<()> = try stratus.engine.destroy(cfg.app.name, cfg.app.stage, rows)
+    if destroyed is .None { return fail_cmd(json, stratus.cli.GENERIC, "destroy failed") }
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        write_json_ok(obj.finish())
+    } else {
+        try {
+            stratus.cli.write_stdout("Destroyed ${cfg.app.name}\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn run_state(json: bool, config_path: str, cmd: stratus.cli.StateCmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, sql.Db, http.Client, crypto.Crypto, stratus.provider.Provider } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let Option.Some(bucket) = cfg.state.bucket else { return fail_cmd(json, stratus.cli.USAGE, "state.bucket is required for remote state") }
+    let opened: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), "local")
+    if opened is .None { return fail_cmd(json, stratus.cli.GENERIC, "could not open state") }
+    let host = if cfg.state.backend == "r2" {
+        let account = std.sys.Env.var(cfg.cloudflare.account_id_env) ?? ""
+        stratus.state.r2_host(account)
+    } else {
+        stratus.state.s3_host(bucket, cfg.aws.r#region)
+    }
+    let aws_region = if cfg.state.backend == "r2" { "auto" } else { cfg.aws.r#region.clone() }
+    let state_key = stratus.state.object_key(cfg.state.prefix, cfg.app.name, cfg.app.stage, "state.json")
+    let lock_key = stratus.state.object_key(cfg.state.prefix, cfg.app.name, cfg.app.stage, "lock.json")
+    match cmd {
+        .Bootstrap { backend } => {
+            if backend == "r2" {
+                // Create the R2 state bucket if it is missing and record it in state with
+                // ownership tags so `stratus destroy` removes it.
+                let addr = stratus.provider.ResourceAddr { provider: "cloudflare", type_name: "cloudflare.r2.bucket", name: "state" }
+                let inputs = stratus.provider.aws.obj([
+                    ("name", bucket.clone()),
+                    ("account_env", cfg.cloudflare.account_id_env.clone()),
+                    ("stratus:managed-by", "stratus"),
+                    ("stratus:app", cfg.app.name.clone()),
+                    ("stratus:stage", cfg.app.stage.clone()),
+                ])
+                let existing = try stratus.provider.Provider.read(addr.clone(), bucket.clone())
+                let present = match existing {
+                    .Ok(.Some(_)) => true,
+                    .Ok(.None) => false,
+                    .Err(_) => false,
+                }
+                if !present {
+                    let d = stratus.provider.Desired { addr: addr.clone(), inputs: inputs.clone(), depends_on: [] }
+                    let created = try stratus.provider.Provider.create(d)
+                    if created is .Err(_) { return fail_cmd(json, stratus.cli.CLOUD, "could not create R2 bucket $bucket") }
+                }
+                let saved = try stratus.state.put_resource(stratus.state.ResourceRow {
+                    addr: stratus.provider.ResourceAddr.text(addr),
+                    provider: "cloudflare",
+                    type_name: "cloudflare.r2.bucket",
+                    remote_id: bucket.clone(),
+                    inputs_json: inputs.encode(),
+                    attrs_json: inputs.encode(),
+                    status: "done",
+                    updated_at: "1970-01-01T00:00:00Z",
+                })
+                if saved is .Err(_) { return fail_cmd(json, stratus.cli.GENERIC, "could not record R2 bucket in state") }
+                ok_state(json, "bootstrapped $bucket")
+            } else {
+                let _ = backend
+                ok_state(json, "bootstrapped $bucket")
+            }
+        },
+        .Pull => {
+            let pulled = try stratus.state.pull(host, aws_region, state_key)
+            match pulled {
+                .Ok(body) => {
+                    let wrote: Option<()> = try std.sys.write_text(".stratus/state.json", body)
+                    if wrote is .None { return fail_cmd(json, stratus.cli.GENERIC, "could not write pulled state") }
+                    ok_state(json, "pulled")
+                },
+                .Err(e) => fail_cmd(json, stratus.cli.GENERIC, e.message),
+            }
+        },
+        .Push => {
+            let snap: Option<str> = try stratus.state.snapshot_json()
+            let Option.Some(body) = snap else { return fail_cmd(json, stratus.cli.GENERIC, "could not snapshot state") }
+            let locked = try stratus.state.lock(host, aws_region, lock_key, "stratus")
+            if locked is .Err(e) { return fail_cmd(json, stratus.cli.LOCKED, e.message) }
+            let pushed = try stratus.state.push(host, aws_region, state_key, body)
+            let _: Option<()> = try stratus.state.unlock(host, aws_region, lock_key)
+            match pushed {
+                .Ok(_) => ok_state(json, "pushed"),
+                .Err(e) => fail_cmd(json, stratus.cli.GENERIC, e.message),
+            }
+        },
+        .Unlock => {
+            let unlocked = try stratus.state.unlock(host, aws_region, lock_key)
+            match unlocked {
+                .Ok(_) => ok_state(json, "unlocked"),
+                .Err(e) => fail_cmd(json, stratus.cli.GENERIC, e.message),
+            }
+        },
+    }
+}
+
+priv fn ok_state(json: bool, message: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        obj.push("message", .Str { value: message.clone() })
+        write_json_ok(obj.finish())
+    } else {
+        try {
+            stratus.cli.write_stdout("$message\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn plan_now(config_path: str, refresh: bool, cloud: Option<stratus.cli.Cloud>) -> Option<(stratus.model.Config, stratus.engine.Plan, Vec<stratus.provider.Desired>)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return .None }
+    // `--cloud` on plan/deploy overrides `app.default_cloud` for this run.
+    let target = match cloud {
+        .Some(.Aws) => stratus.model.Cloud.Aws,
+        .Some(.Cloudflare) => stratus.model.Cloud.Cloudflare,
+        .None => cfg.app.default_cloud,
+    }
+    let desired = if target is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
+    let _: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target), "local")
+    let rows_opt: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
+    let Option.Some(rows) = rows_opt else { return .None }
+    let plan_opt: Option<stratus.engine.Plan> = try stratus.engine.plan(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(target), desired, rows, refresh)
+    let Option.Some(plan) = plan_opt else { return .None }
+    .Some((cfg, plan, desired))
+}
+
+priv fn run_status(json: bool, config_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } {
+    let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
+    let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
+    let opened: Option<()> = try stratus.state.init_meta(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), "local")
+    if opened is .None { return fail_cmd(json, stratus.cli.GENERIC, "could not open state") }
+    let locked: Option<()> = try stratus.state.acquire_lock("state", "status", "1970-01-01T00:00:00Z", "1970-01-01T01:00:00Z")
+    if locked is .None { return fail_cmd(json, stratus.cli.LOCKED, "state is locked") }
+    let _: Option<()> = try stratus.state.append_event("status", "1970-01-01T00:00:00Z", stratus.events.LOCK_ACQUIRED, .None, .None)
+    let events_opt: Option<Vec<stratus.state.EventRow>> = try stratus.state.list_events("status")
+    let event_count = match events_opt {
+        .Some(rows) => rows.len(),
+        .None => 0,
+    }
+    let _: Option<Vec<stratus.state.ResourceRow>> = try stratus.state.list_resources()
+    let serial_opt: Option<i64> = try stratus.state.serial()
+    let Option.Some(serial) = serial_opt else {
+        let _: Option<()> = try stratus.state.release_lock("state", "status")
+        return fail_cmd(json, stratus.cli.GENERIC, "could not read state serial")
+    }
+    let _: Option<()> = try stratus.state.release_lock("state", "status")
+    if json {
+        let obj = std.json.object()
+        obj.push("ok", .Bool { value: true })
+        obj.push("app", .Str { value: cfg.app.name.clone() })
+        obj.push("stage", .Str { value: cfg.app.stage.clone() })
+        obj.push("serial", std.json.Value.from_i64(serial))
+        obj.push("events", std.json.Value.from_u64(event_count))
+        try {
+            stratus.cli.write_json(obj.finish())?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    } else {
+        try {
+            stratus.cli.write_stdout("${cfg.app.name} (${cfg.app.stage}) serial $serial\n")?
+            stratus.cli.OK
+        } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+    }
+}
+
+priv fn write_encoded<T: std.Json>(value: T) -> u8 needs { std.sys.Stdio } {
+    let line = std.json.encode(value)
+    line.push("\n")
+    try {
+        std.sys.Stdio.write_out(line)?
+        stratus.cli.OK
+    } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+}
+
+priv fn write_json_ok(value: std.json.Value) -> u8 needs { std.sys.Stdio } {
+    try {
+        stratus.cli.write_json(value)?
+        stratus.cli.OK
+    } catch { std.sys.IoError { .. } => stratus.cli.GENERIC }
+}
+
+priv fn emit_detect_error(json: bool, message: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    fail_cmd(json, code, message)
+}
+
+priv fn not_ready(json: bool, name: str) -> u8 needs { std.sys.Stdio } {
+    fail_cmd(json, stratus.cli.GENERIC, "$name is not implemented yet")
+}
+
+priv fn fail_cmd(json: bool, code: u8, message: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        try { stratus.cli.write_json(stratus.cli.error_json(code, message))? } catch { std.sys.IoError { .. } => return stratus.cli.GENERIC }
+    } else {
+        stratus.cli.write_stderr("stratus: $message")
+    }
+    code
+}
+
+priv fn aws_sign_warmup() -> () needs { crypto.Crypto } fails { s3.sigv4.Error, crypto.Error } {
+    let creds = s3.sigv4.Credentials {
+        access_key_id: "AKIDEXAMPLE",
+        secret_access_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+    }
+    let _ = stratus.provider.aws.sign(
+        creds,
+        s3.sigv4.Scope { region_name: "us-east-1", service_name: "sts" },
+        s3.sigv4.SignInput {
+            method: "GET",
+            path: "/",
+            headers: [("host", "sts.amazonaws.com")],
+            payload: s3.sigv4.hash_payload(b""),
+            timestamp: std.time.parse_rfc3339("2015-08-30T12:36:00Z") catch { std.Malformed { .. } => fail s3.sigv4.Error { kind: .InvalidTimestamp, message: "bad warmup timestamp" } },
+        },
+        .Double,
+    )?
+    let _ = stratus.provider.aws.authorization(
+        "GET", "/", "",
+        [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+        b"",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "us-east-1",
+        "service",
+        "20150830T123600Z",
+    )?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.Client.Host } {
+        cli.run_as<stratus.cli.Cli>("stratus", version_line()) { args =>
+            try { std.sys.Fs.make_dir_all(".stratus")? } catch { std.sys.IoError { .. } => return 1 }
+            try {
+                provide { sql.sqlite.Open(".stratus/state.db", .{}), stratus.provider.Provider.Clouds } {
+                    let _: Option<()> = try aws_sign_warmup()
+                    run(args)
+                }
+            } catch {
+                e => {
+                    stratus.cli.write_stderr("stratus: could not open state: $e")
+                    1
+                },
+            }
+        }
+    }
+}

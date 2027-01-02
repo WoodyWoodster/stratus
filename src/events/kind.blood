@@ -1,0 +1,12 @@
+namespace stratus.events
+
+/// Stable event kinds. A future control plane reads this feed.
+pub const PLAN_CREATED: str = "plan.created"
+pub const STEP_STARTED: str = "step.started"
+pub const STEP_RETRY: str = "step.retry"
+pub const STEP_DONE: str = "step.done"
+pub const STEP_FAILED: str = "step.failed"
+pub const ROLLBACK_STARTED: str = "rollback.started"
+pub const DRIFT_FOUND: str = "drift.found"
+pub const LOCK_ACQUIRED: str = "lock.acquired"
+pub const LOCK_RELEASED: str = "lock.released"

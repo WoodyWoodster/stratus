@@ -1,0 +1,184 @@
+namespace stratus.engine
+
+pub const MAX_ATTEMPTS: u64 = 4
+
+@derive(std.Eq, std.Show)
+pub enum ApplyError {
+    Provider { message: str, rolled_back: bool },
+    State { message: str },
+}
+
+/// Apply `plan` in order. Journals pending/done. Retries retryable errors. Rolls back on failure.
+pub fn apply(
+    plan: Plan,
+    desired: Vec<stratus.provider.Desired>,
+    rollback: bool,
+) -> () needs { stratus.provider.Provider, sql.Db, std.sys.Clock } fails { ApplyError } {
+    let completed: Vec<str> = []
+    for change in plan.changes {
+        if change.action == "noop" { continue }
+        journal(change.addr, "pending")?
+        let result: Option<()> = try apply_one(change, desired)
+        if result is .Some(_) {
+            journal(change.addr, "done")?
+            completed.push(change.addr.clone())
+        } else {
+            journal(change.addr, "failed")?
+            if rollback {
+                let undone = rollback_completed(completed, desired)
+                fail ApplyError.Provider { message: "apply failed for ${change.addr}", rolled_back: undone }
+            }
+            fail ApplyError.Provider { message: "apply failed for ${change.addr}", rolled_back: false }
+        }
+    }
+}
+
+priv fn apply_one(change: PlanChange, desired: Vec<stratus.provider.Desired>) -> () needs { stratus.provider.Provider, sql.Db, std.sys.Clock } fails { ApplyError } {
+    if change.action == "delete" {
+        let row_opt: Option<Option<stratus.state.ResourceRow>> = try stratus.state.get_resource(change.addr)
+        let Option.Some(inner) = row_opt else { fail ApplyError.State { message: "state read failed" } }
+        let Option.Some(row) = inner else { return }
+        let observed = row_observed(row)
+        let deleted: Option<()> = try retry_delete(observed)
+        if deleted is .None { fail ApplyError.Provider { message: "delete failed for ${change.addr}", rolled_back: false } }
+        let gone: Option<()> = try stratus.state.delete_resource(change.addr)
+        if gone is .None { fail ApplyError.State { message: "state delete failed" } }
+        return
+    }
+    let Option.Some(d) = apply_find_desired(desired, change.addr) else {
+        fail ApplyError.State { message: "missing desired ${change.addr}" }
+    }
+    if change.action == "create" || change.action == "replace" {
+        let created: Option<stratus.provider.Observed> = try retry_create(d)
+        let Option.Some(observed) = created else { fail ApplyError.Provider { message: "create failed for ${change.addr}", rolled_back: false } }
+        persist(d, observed, "done")?
+        return
+    }
+    if change.action == "update" {
+        let row_opt: Option<Option<stratus.state.ResourceRow>> = try stratus.state.get_resource(change.addr)
+        let Option.Some(inner) = row_opt else { fail ApplyError.State { message: "state read failed" } }
+        let Option.Some(row) = inner else { fail ApplyError.State { message: "update missing ${change.addr}" } }
+        let updated: Option<stratus.provider.Observed> = try retry_update(d, row_observed(row))
+        let Option.Some(observed) = updated else { fail ApplyError.Provider { message: "update failed for ${change.addr}", rolled_back: false } }
+        persist(d, observed, "done")?
+    }
+}
+
+priv fn retry_create(d: stratus.provider.Desired) -> stratus.provider.Observed needs { stratus.provider.Provider, std.sys.Clock } fails { stratus.provider.ProviderError } {
+    loop (attempt: u64 = 0) {
+        match (try stratus.provider.Provider.create(d)) {
+            .Ok(o) => break o,
+            .Err(err) => {
+                if err.kind is .Retryable && attempt + 1 < MAX_ATTEMPTS {
+                    std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt, err.retry_after_ms)))
+                    continue(attempt + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+priv fn retry_update(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed needs { stratus.provider.Provider, std.sys.Clock } fails { stratus.provider.ProviderError } {
+    loop (attempt: u64 = 0) {
+        match (try stratus.provider.Provider.update(d, o)) {
+            .Ok(out) => break out,
+            .Err(err) => {
+                if err.kind is .Retryable && attempt + 1 < MAX_ATTEMPTS {
+                    std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt, err.retry_after_ms)))
+                    continue(attempt + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+priv fn retry_delete(o: stratus.provider.Observed) -> () needs { stratus.provider.Provider, std.sys.Clock } fails { stratus.provider.ProviderError } {
+    loop (attempt: u64 = 0) {
+        match (try stratus.provider.Provider.delete(o)) {
+            .Ok(_) => break,
+            .Err(err) => {
+                if err.kind is .Retryable && attempt + 1 < MAX_ATTEMPTS {
+                    std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt, err.retry_after_ms)))
+                    continue(attempt + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+priv fn backoff_ms(attempt: u64, retry_after_ms: Option<u64>) -> i64 {
+    if retry_after_ms is .Some(ms) { return ms.to_i64() }
+    let base: u64 = 10
+    let shift = if attempt > 6 { 6 } else { attempt }
+    (base * (1 << shift)).to_i64()
+}
+
+priv fn rollback_completed(completed: Vec<str>, desired: Vec<stratus.provider.Desired>) -> bool needs { stratus.provider.Provider, sql.Db } {
+    let ok = true
+    let i = completed.len()
+    while i > 0 {
+        i -= 1
+        let addr = completed[i].clone()
+        let row_res = try stratus.state.get_resource(addr)
+        if row_res is .Ok(.Some(row)) {
+            // Data resources are never deleted by rollback.
+            if row.type_name.contains("bucket") { continue }
+            let observed = row_observed(row)
+            let deleted: Option<()> = try stratus.provider.Provider.delete(observed)
+            if deleted is .None {
+                let _: Option<()> = try stratus.state.set_status(addr, "tainted")
+                ok = false
+            } else {
+                let _: Option<()> = try stratus.state.delete_resource(addr)
+            }
+        }
+    }
+    ok
+}
+
+priv fn persist(d: stratus.provider.Desired, o: stratus.provider.Observed, status: str) -> () needs { sql.Db } fails { ApplyError } {
+    let written: Option<()> = try stratus.state.put_resource(stratus.state.ResourceRow {
+        addr: stratus.provider.ResourceAddr.text(d.addr),
+        provider: d.addr.provider.clone(),
+        type_name: d.addr.type_name.clone(),
+        remote_id: o.remote_id.clone(),
+        inputs_json: d.inputs.encode(),
+        attrs_json: o.attrs.encode(),
+        status: status.clone(),
+        updated_at: "1970-01-01T00:00:00Z",
+    })
+    if written is .None { fail ApplyError.State { message: "state write failed" } }
+}
+
+priv fn journal(addr: str, status: str) -> () needs { sql.Db } fails { ApplyError } {
+    let written: Option<()> = try stratus.state.set_status(addr, status)
+    if written is .None { fail ApplyError.State { message: "journal failed" } }
+}
+
+priv fn apply_find_desired(desired: Vec<stratus.provider.Desired>, addr: str) -> Option<stratus.provider.Desired> {
+    for d in desired {
+        if stratus.provider.ResourceAddr.text(d.addr) == addr { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn row_observed(row: stratus.state.ResourceRow) -> stratus.provider.Observed {
+    stratus.provider.Observed {
+        addr: stratus.provider.ResourceAddr { provider: row.provider.clone(), type_name: row.type_name.clone(), name: name_of(row.addr) },
+        remote_id: row.remote_id.clone(),
+        attrs: parse_attrs(row.attrs_json),
+    }
+}
+
+priv fn parse_attrs(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    parsed ?? .Null
+}
+
+priv fn name_of(addr: str) -> str {
+    let parts = addr.split(".")
+    if parts.len() == 0 { addr.clone() } else { parts[parts.len() - 1].clone() }
+}

@@ -1,0 +1,105 @@
+namespace stratus.expand
+
+/// Expand a cloud-neutral config into AWS desired resources.
+pub fn aws(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { std.sys.Fs } {
+    let kind = cfg.app.kind ?? stratus.model.Kind.StaticSite
+    if kind is .Function { aws_function(cfg) } else { aws_static(cfg) }
+}
+
+priv fn aws_static(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> needs { std.sys.Fs } {
+    let bucket = bucket_name(cfg)
+    let aws_region = cfg.aws.r#region.clone()
+    let site = addr("aws", "aws.s3.bucket", "site")
+    let objects = addr("aws", "aws.s3.object", "site")
+    let oac = addr("aws", "aws.cloudfront.origin_access_control", "site")
+    let dist = addr("aws", "aws.cloudfront.distribution", "site")
+    let policy = addr("aws", "aws.s3.bucket_policy", "site")
+    let dir = (cfg.build.output ?? "dist").clone()
+    [
+        desired(site.clone(), bucket_inputs(cfg, bucket.clone(), aws_region.clone(), false), []),
+        desired(objects.clone(), object_inputs(bucket.clone(), aws_region.clone(), dir), [site.clone()]),
+        desired(oac.clone(), stratus.provider.aws.obj([("name", "${cfg.app.name}-${cfg.app.stage}-oac")]), [site.clone()]),
+        desired(dist.clone(), stratus.provider.aws.obj([
+            ("bucket", bucket.clone()),
+            ("oac_id", "${cfg.app.name}-${cfg.app.stage}-oac"),
+            ("caller", "${cfg.app.name}-${cfg.app.stage}"),
+            ("region", aws_region.clone()),
+        ]), [oac.clone(), objects.clone()]),
+        desired(policy, stratus.provider.aws.obj([
+            ("bucket", bucket.clone()),
+            ("region", aws_region.clone()),
+            ("policy", site_policy(bucket)),
+        ]), [dist.clone()]),
+    ]
+}
+
+priv fn aws_function(cfg: stratus.model.Config) -> Vec<stratus.provider.Desired> {
+    let aws_region = cfg.aws.r#region.clone()
+    let role_name = "${cfg.app.name}-${cfg.app.stage}-lambda"
+    let fn_name = "${cfg.app.name}-${cfg.app.stage}"
+    let role = addr("aws", "aws.iam.role", "exec")
+    let policy = addr("aws", "aws.iam.role_policy", "exec")
+    let func = addr("aws", "aws.lambda.function", "app")
+    let url = addr("aws", "aws.lambda.function_url", "app")
+    let logs = addr("aws", "aws.cloudwatch.log_group", "app")
+    let handler = (cfg.function.handler ?? "index.handler").clone()
+    [
+        desired(role.clone(), stratus.provider.aws.obj([
+            ("role", role_name.clone()),
+            ("trust", lambda_trust()),
+            ("app", cfg.app.name.clone()),
+            ("stage", cfg.app.stage.clone()),
+        ]), []),
+        desired(policy.clone(), stratus.provider.aws.obj([
+            ("role", role_name.clone()),
+            ("policy", logs_policy()),
+        ]), [role.clone()]),
+        desired(func.clone(), stratus.provider.aws.obj([
+            ("name", fn_name.clone()),
+            ("region", aws_region.clone()),
+            ("handler", handler),
+            ("role_arn", "arn:aws:iam::000000000000:role/$role_name"),
+            ("zip_base64", "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="),
+        ]), [policy.clone()]),
+        desired(url, stratus.provider.aws.obj([("name", fn_name.clone()), ("region", aws_region.clone())]), [func.clone()]),
+        desired(logs, stratus.provider.aws.obj([("name", "/aws/lambda/$fn_name"), ("region", aws_region.clone())]), [func.clone()]),
+    ]
+}
+
+priv fn bucket_name(cfg: stratus.model.Config) -> str {
+    "${cfg.app.name}-${cfg.app.stage}-site"
+}
+
+priv fn bucket_inputs(cfg: stratus.model.Config, bucket: str, aws_region: str, versioning: bool) -> std.json.Value {
+    let b = std.json.object()
+    b.push("bucket", .Str { value: bucket.clone() })
+    b.push("region", .Str { value: aws_region.clone() })
+    b.push("app", .Str { value: cfg.app.name.clone() })
+    b.push("stage", .Str { value: cfg.app.stage.clone() })
+    b.push("versioning", .Bool { value: versioning })
+    b.finish()
+}
+
+priv fn object_inputs(bucket: str, aws_region: str, dir: str) -> std.json.Value {
+    stratus.provider.aws.obj([("bucket", bucket.clone()), ("region", aws_region.clone()), ("dir", dir.clone())])
+}
+
+priv fn site_policy(bucket: str) -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowCloudFront\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"cloudfront.amazonaws.com\"},\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$bucket/*\"}]}"
+}
+
+priv fn lambda_trust() -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+}
+
+priv fn logs_policy() -> str {
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogGroup\",\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"arn:aws:logs:*:*:*\"}]}"
+}
+
+priv fn addr(provider: str, type_name: str, name: str) -> stratus.provider.ResourceAddr {
+    stratus.provider.ResourceAddr { provider: provider.clone(), type_name: type_name.clone(), name: name.clone() }
+}
+
+priv fn desired(addr: stratus.provider.ResourceAddr, inputs: std.json.Value, depends_on: Vec<stratus.provider.ResourceAddr>) -> stratus.provider.Desired {
+    stratus.provider.Desired { addr: addr.clone(), inputs: inputs.clone(), depends_on: depends_on.clone() }
+}

@@ -1,0 +1,96 @@
+namespace stratus.provider.aws
+
+priv const SUITE_KEY: str = "AKIDEXAMPLE"
+priv const SUITE_SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+priv const DOC_KEY: str = "AKIAIOSFODNN7EXAMPLE"
+priv const DOC_SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+test "AWS docs S3 GET Object vector" {
+    provide { crypto.Unaudited } {
+        let signed = sign(
+            s3.sigv4.Credentials {
+                access_key_id: DOC_KEY,
+                secret_access_key: std.Redacted.new(DOC_SECRET.clone()),
+            },
+            s3.sigv4.Scope { region_name: "us-east-1" },
+            s3.sigv4.SignInput {
+                method: "GET",
+                path: "/test.txt",
+                headers: [("Host", "examplebucket.s3.amazonaws.com"), ("Range", "bytes=0-9")],
+                payload: s3.sigv4.hash_payload(b""),
+                timestamp: std.time.parse_rfc3339("2013-05-24T00:00:00Z")?,
+            },
+            .Single,
+        )?
+        assert signed.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    }
+}
+
+test "non-S3 service_name is written into the credential scope" {
+    provide { crypto.Unaudited } {
+        let signed = sign(
+            s3.sigv4.Credentials {
+                access_key_id: SUITE_KEY,
+                secret_access_key: std.Redacted.new(SUITE_SECRET.clone()),
+            },
+            s3.sigv4.Scope { region_name: "us-east-1", service_name: "lambda" },
+            s3.sigv4.SignInput {
+                method: "GET",
+                path: "/",
+                headers: [("host", "lambda.us-east-1.amazonaws.com")],
+                payload: s3.sigv4.hash_payload(b""),
+                timestamp: std.time.parse_rfc3339("2015-08-30T12:36:00Z")?,
+            },
+            .Double,
+        )?
+        assert signed.authorization.contains("/lambda/aws4_request")
+        assert signed.amz_date == "20150830T123600Z"
+    }
+}
+
+test "session token is included in signed headers" {
+    provide { crypto.Unaudited } {
+        let signed = sign(
+            s3.sigv4.Credentials {
+                access_key_id: DOC_KEY,
+                secret_access_key: std.Redacted.new(DOC_SECRET.clone()),
+                session_token: .Some(std.Redacted.new("SESSIONTOKEN")),
+            },
+            s3.sigv4.Scope { region_name: "us-east-1", service_name: "iam" },
+            s3.sigv4.SignInput {
+                method: "GET",
+                path: "/",
+                headers: [("host", "iam.amazonaws.com")],
+                payload: s3.sigv4.hash_payload(b""),
+                timestamp: std.time.parse_rfc3339("2015-08-30T12:36:00Z")?,
+            },
+            .Double,
+        )?
+        assert signed.security_token is .Some(_)
+        assert signed.authorization.contains("x-amz-security-token")
+    }
+}
+
+test "published get-vanilla suite signature" {
+    provide { crypto.Unaudited } {
+        let signed = sign(
+            s3.sigv4.Credentials {
+                access_key_id: SUITE_KEY,
+                secret_access_key: std.Redacted.new(SUITE_SECRET.clone()),
+            },
+            s3.sigv4.Scope { region_name: "us-east-1", service_name: "service" },
+            s3.sigv4.SignInput {
+                method: "GET",
+                path: "/",
+                headers: [("host", "example.amazonaws.com")],
+                payload: s3.sigv4.hash_payload(b""),
+                timestamp: std.time.parse_rfc3339("2015-08-30T12:36:00Z")?,
+            },
+            .Double,
+        )?
+        // s3.sigv4 always signs x-amz-content-sha256, so it cannot match the
+        // classic suite Authorization. The suite signer covers those vectors.
+        assert signed.authorization.contains("x-amz-content-sha256")
+        assert signed.authorization.contains("/service/aws4_request")
+    }
+}

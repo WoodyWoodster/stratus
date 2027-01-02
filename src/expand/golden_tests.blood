@@ -1,0 +1,20 @@
+namespace stratus.expand
+
+test "aws and cloudflare plans match golden files for the sample apps" {
+    provide { std.sys.Host, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        check_app("testdata/apps/vite-static/stratus.toml", "vite-static")?
+        check_app("testdata/apps/plain-html/stratus.toml", "plain-html")?
+        check_app("testdata/apps/node-function/stratus.toml", "node-function")?
+    }
+}
+
+priv fn check_app(path: str, name: str) -> () needs { std.sys.Fs, stratus.provider.Provider } fails { stratus.config.Error, toml.Error, stratus.engine.Error, stratus.provider.ProviderError, stratus.graph.Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let cfg = stratus.config.parse(text)?
+    let aws_plan = stratus.engine.plan(cfg.app.name, cfg.app.stage, "aws", aws(cfg), [], false)?
+    let cf_plan = stratus.engine.plan(cfg.app.name, cfg.app.stage, "cloudflare", cloudflare(cfg), [], false)?
+    let aws_gold = std.sys.Fs.read_text("testdata/golden/aws/$name.plan.json")?
+    let cf_gold = std.sys.Fs.read_text("testdata/golden/cloudflare/$name.plan.json")?
+    assert std.json.encode(aws_plan) == aws_gold.trim()
+    assert std.json.encode(cf_plan) == cf_gold.trim()
+}
