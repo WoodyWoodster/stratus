@@ -1,0 +1,30 @@
+namespace stratus.expand
+
+priv fn static_cfg() -> stratus.model.Config {
+    stratus.model.Config {
+        app: stratus.model.App { name: "shop", kind: .Some(.StaticSite), default_cloud: .Aws, stage: "prod" },
+        build: stratus.model.Build { output: .Some("dist") },
+    }
+}
+
+test "static site expands to bucket, objects, oac, distribution, and policy" {
+    provide { std.sys.MemFs } {
+        let nodes = aws(static_cfg())
+        assert nodes.len() == 5
+        assert nodes[0].addr.type_name == "aws.s3.bucket"
+        assert nodes[3].addr.type_name == "aws.cloudfront.distribution"
+        assert nodes[4].depends_on.len() == 1
+    }
+}
+
+test "function expands to role, policy, lambda, url, and logs" {
+    provide { std.sys.MemFs } {
+        let cfg = stratus.model.Config {
+            app: stratus.model.App { name: "api", kind: .Some(.Function), default_cloud: .Aws, stage: "prod" },
+        }
+        let nodes = aws(cfg)
+        assert nodes.len() == 5
+        assert nodes[2].addr.type_name == "aws.lambda.function"
+        assert nodes[3].addr.type_name == "aws.lambda.function_url"
+    }
+}

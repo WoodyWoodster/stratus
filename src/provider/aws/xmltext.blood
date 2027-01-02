@@ -1,0 +1,46 @@
+namespace stratus.provider.aws
+
+/// First text node inside `<name>...</name>`, using the XML scanner.
+pub fn tag_text(body: str, name: str) -> Option<str> {
+    let scanner = xml.Scanner.new()
+    scanner.push(body)
+    scanner.finish()
+    let take = false
+    loop (scanner: xml.Scanner = scanner, take: bool = take) {
+        let step = try scanner.next()
+        match step {
+            .Ok(.Token { token }) => {
+                if token.kind is .StartTag && tag_name(scanner, token) == name {
+                    continue(scanner, true)
+                }
+                if take && (token.kind is .Text || token.kind is .Cdata) {
+                    break .Some(token_text(scanner, token))
+                }
+                if token.kind is .EndTag && tag_name(scanner, token) == name {
+                    continue(scanner, false)
+                }
+                continue(scanner, take)
+            },
+            .Ok(.NeedMore) => continue(scanner, take),
+            .Ok(.Eof) => break .None,
+            .Err(_) => break .None,
+        }
+    }
+}
+
+priv fn tag_name(scanner: xml.Scanner, token: xml.Token) -> str {
+    let buf = scanner.buffer()
+    let start = token.name_start
+    let end = token.name_end
+    if end <= start || end > buf.len() { return "" }
+    let slice = buf[start..end]
+    std.text.from_utf8_lossy(slice)
+}
+
+priv fn token_text(scanner: xml.Scanner, token: xml.Token) -> str {
+    let buf = scanner.buffer()
+    let start = token.body_start
+    let end = token.body_end
+    if end < start || end > buf.len() { return "" }
+    xml.decode(buf[start..end])
+}

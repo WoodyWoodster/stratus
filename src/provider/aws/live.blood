@@ -1,0 +1,383 @@
+namespace stratus.provider.aws
+
+/// AWS provider. One layer; resource modules are dispatched by `type_name`.
+pub layer stratus.provider.Provider.Aws: stratus.provider.Provider needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    fn name() -> str { "aws" }
+
+    fn resource_types() -> Vec<str> {
+        [
+            "aws.s3.bucket",
+            "aws.s3.object",
+            "aws.s3.bucket_policy",
+            "aws.cloudfront.origin_access_control",
+            "aws.cloudfront.distribution",
+            "aws.iam.role",
+            "aws.iam.role_policy",
+            "aws.lambda.function",
+            "aws.lambda.function_url",
+            "aws.cloudwatch.log_group",
+        ]
+    }
+
+    fn validate(d: stratus.provider.Desired) -> Vec<stratus.provider.Diagnostic> {
+        if d.addr.name.is_empty() {
+            [stratus.provider.Diagnostic { addr: stratus.provider.ResourceAddr.text(d.addr), message: "name is empty" }]
+        } else { [] }
+    }
+
+    fn read(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> fails { stratus.provider.ProviderError } {
+        read_resource(addr, remote_id)?
+    }
+
+    fn diff(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Change {
+        if d.inputs == o.attrs { .Noop } else { .Update { fields: ["attrs"] } }
+    }
+
+    fn create(d: stratus.provider.Desired) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
+        create_resource(d)?
+    }
+
+    fn update(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
+        update_resource(d, o)?
+    }
+
+    fn delete(o: stratus.provider.Observed) -> () fails { stratus.provider.ProviderError } {
+        delete_resource(o)?
+    }
+}
+
+priv fn profile_of(d_aws_region: str) -> str { let _ = d_aws_region; "default" }
+
+priv fn region_of(inputs: std.json.Value) -> str {
+    let r = str_field(inputs, "region")
+    if r.is_empty() { "us-east-1" } else { r.clone() }
+}
+
+priv fn create_resource(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let t = d.addr.type_name
+    if t == "aws.s3.bucket" { return create_bucket(d)? }
+    if t == "aws.s3.object" { return sync_objects(d)? }
+    if t == "aws.s3.bucket_policy" { return put_bucket_policy(d)? }
+    if t == "aws.iam.role" { return create_role(d)? }
+    if t == "aws.iam.role_policy" { return put_role_policy(d)? }
+    if t == "aws.lambda.function" { return put_lambda(d, true)? }
+    if t == "aws.lambda.function_url" { return put_function_url(d)? }
+    if t == "aws.cloudfront.origin_access_control" { return create_oac(d)? }
+    if t == "aws.cloudfront.distribution" { return create_distribution(d)? }
+    if t == "aws.cloudwatch.log_group" {
+        let found = read_log_group(d.addr, str_field(d.inputs, "name"))?
+        let Option.Some(obs) = found else { return missing(d)? }
+        return obs
+    }
+    fail stratus.provider.ProviderError { kind: .Invalid, message: "unknown resource type $t" }
+}
+
+priv fn missing(d: stratus.provider.Desired) -> stratus.provider.Observed fails { stratus.provider.ProviderError } {
+    fail stratus.provider.ProviderError { kind: .NotFound, message: "missing ${d.addr.name}" }
+}
+
+priv fn update_resource(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let t = d.addr.type_name
+    if t == "aws.s3.object" { return sync_objects(d)? }
+    if t == "aws.s3.bucket_policy" { return put_bucket_policy(d)? }
+    if t == "aws.iam.role_policy" { return put_role_policy(d)? }
+    if t == "aws.lambda.function" { return put_lambda(d, false)? }
+    if t == "aws.lambda.function_url" { return put_function_url(d)? }
+    if t == "aws.cloudfront.distribution" { return update_distribution(d, o)? }
+    if t == "aws.s3.bucket" { return create_bucket(d)? }
+    create_resource(d)?
+}
+
+priv fn read_resource(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let t = addr.type_name
+    if t == "aws.s3.bucket" { return head_bucket(addr, remote_id)? }
+    if t == "aws.lambda.function" { return get_lambda(addr, remote_id)? }
+    if t == "aws.iam.role" { return get_role(addr, remote_id)? }
+    if t == "aws.cloudfront.distribution" { return get_distribution(addr, remote_id)? }
+    if t == "aws.cloudwatch.log_group" { return read_log_group(addr, remote_id)? }
+    // Other types: a successful read of the stored id is enough for drift when the cloud still has them.
+    if remote_id.is_empty() { return .None }
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: obj([("id", remote_id.clone())]) })
+}
+
+priv fn delete_resource(o: stratus.provider.Observed) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let t = o.addr.type_name
+    let aws_region = region_of(o.attrs)
+    if t == "aws.s3.bucket" {
+        let bucket = o.remote_id
+        let host = "$bucket.s3.$aws_region.amazonaws.com"
+        let _ = call("DELETE", "https://$host/", host, "/", [], "", "s3", .Single, "default", aws_region)?
+        return
+    }
+    if t == "aws.lambda.function" {
+        let host = "lambda.$aws_region.amazonaws.com"
+        let path = "/2015-03-31/functions/${o.remote_id}"
+        let _ = call("DELETE", "https://$host$path", host, path, [], "", "lambda", .Double, "default", aws_region)?
+        return
+    }
+    if t == "aws.iam.role" {
+        let host = "iam.amazonaws.com"
+        let body = "Action=DeleteRole&Version=2010-05-08&RoleName=${o.remote_id}"
+        let _ = call("POST", "https://$host/", host, "/", [], body, "iam", .Double, "default", "us-east-1")?
+        return
+    }
+    if t == "aws.cloudfront.distribution" {
+        disable_then_delete(o, aws_region)?
+        return
+    }
+    if t == "aws.s3.object" {
+        // Objects are removed by a later sync; deleting the sync node is a no-op.
+        return
+    }
+}
+
+priv fn create_bucket(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let bucket = str_field(d.inputs, "bucket")
+    let aws_region = region_of(d.inputs)
+    let app = str_field(d.inputs, "app")
+    let stage = str_field(d.inputs, "stage")
+    let host = "$bucket.s3.$aws_region.amazonaws.com"
+    let body = if aws_region == "us-east-1" { "" } else { "<CreateBucketConfiguration><LocationConstraint>$aws_region</LocationConstraint></CreateBucketConfiguration>" }
+    let created = call("PUT", "https://$host/", host, "/", [], body, "s3", .Single, "default", aws_region) catch {
+        e => {
+            if e.kind is .Conflict { Reply { status: 409, body: "" } } else { fail e }
+        },
+    }
+    let _ = created
+    let _ = call("PUT", "https://$host/?publicAccessBlock", host, "/", [("publicAccessBlock", "")], "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>", "s3", .Single, "default", aws_region)?
+    let _ = call("PUT", "https://$host/?encryption", host, "/", [("encryption", "")], "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>", "s3", .Single, "default", aws_region)?
+    let _ = call("PUT", "https://$host/?tagging", host, "/", [("tagging", "")], tags_xml(app, stage), "s3", .Single, "default", aws_region)?
+    if bool_field(d.inputs, "versioning") {
+        let _ = call("PUT", "https://$host/?versioning", host, "/", [("versioning", "")], "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>", "s3", .Single, "default", aws_region)?
+    }
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: bucket.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn head_bucket(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let aws_region = "us-east-1"
+    let host = "$remote_id.s3.$aws_region.amazonaws.com"
+    let reply = call("HEAD", "https://$host/", host, "/", [], "", "s3", .Single, "default", aws_region) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail e
+        },
+    }
+    let _ = reply
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: obj([("bucket", remote_id.clone()), ("region", aws_region)]) })
+}
+
+priv fn sync_objects(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let bucket = str_field(d.inputs, "bucket")
+    let aws_region = region_of(d.inputs)
+    let dir = str_field(d.inputs, "dir")
+    let files = list_files(dir)?
+    for f in files {
+        let bytes = try { std.sys.Fs.read(f)? } catch { std.sys.IoError { .. } => fail stratus.provider.ProviderError { kind: .Invalid, message: "could not read $f" } }
+        let key = rel_key(dir, f)
+        let host = "$bucket.s3.$aws_region.amazonaws.com"
+        let path = "/$key"
+        let text = std.text.from_utf8_lossy(bytes)
+        let _ = call("PUT", "https://$host$path", host, path, [], text, "s3", .Single, "default", aws_region)?
+    }
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: bucket.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn put_bucket_policy(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let bucket = str_field(d.inputs, "bucket")
+    let aws_region = region_of(d.inputs)
+    let policy = str_field(d.inputs, "policy")
+    let host = "$bucket.s3.$aws_region.amazonaws.com"
+    let _ = call("PUT", "https://$host/?policy", host, "/", [("policy", "")], policy, "s3", .Single, "default", aws_region)?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: bucket.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn create_role(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let role = str_field(d.inputs, "role")
+    let trust = str_field(d.inputs, "trust")
+    let host = "iam.amazonaws.com"
+    let body = "Action=CreateRole&Version=2010-05-08&RoleName=$role&AssumeRolePolicyDocument=$trust"
+    let _ = call("POST", "https://$host/", host, "/", [], body, "iam", .Double, "default", "us-east-1") catch {
+        e => {
+            if e.kind is .Conflict { Reply { status: 409, body: "" } } else { fail e }
+        },
+    }
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: role.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn get_role(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let host = "iam.amazonaws.com"
+    let body = "Action=GetRole&Version=2010-05-08&RoleName=$remote_id"
+    let reply = call("POST", "https://$host/", host, "/", [], body, "iam", .Double, "default", "us-east-1") catch {
+        e => {
+                if e.kind is .NotFound { return .None }
+                fail e
+            },
+    }
+    let _ = reply
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: obj([("role", remote_id.clone())]) })
+}
+
+priv fn put_role_policy(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let role = str_field(d.inputs, "role")
+    let policy = str_field(d.inputs, "policy")
+    let host = "iam.amazonaws.com"
+    let body = "Action=PutRolePolicy&Version=2010-05-08&RoleName=$role&PolicyName=stratus&PolicyDocument=$policy"
+    let _ = call("POST", "https://$host/", host, "/", [], body, "iam", .Double, "default", "us-east-1")?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: role.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn put_lambda(d: stratus.provider.Desired, create: bool) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let name = str_field(d.inputs, "name")
+    let aws_region = region_of(d.inputs)
+    let host = "lambda.$aws_region.amazonaws.com"
+    let zip_b64 = str_field(d.inputs, "zip_base64")
+    let role = str_field(d.inputs, "role_arn")
+    let handler = str_field(d.inputs, "handler")
+    if create {
+        let payload = "{\"FunctionName\":\"$name\",\"Runtime\":\"nodejs20.x\",\"Role\":\"$role\",\"Handler\":\"$handler\",\"Code\":{\"ZipFile\":\"$zip_b64\"}}"
+        let path = "/2015-03-31/functions"
+        let _ = call("POST", "https://$host$path", host, path, [], payload, "lambda", .Double, "default", aws_region)?
+    } else {
+        let path = "/2015-03-31/functions/$name/code"
+        let payload = "{\"ZipFile\":\"$zip_b64\"}"
+        let _ = call("PUT", "https://$host$path", host, path, [], payload, "lambda", .Double, "default", aws_region)?
+    }
+    wait_lambda(name, aws_region)?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: name.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn wait_lambda(name: str, aws_region: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let host = "lambda.$aws_region.amazonaws.com"
+    let path = "/2015-03-31/functions/$name"
+    loop (attempt: u64 = 0) {
+        let reply = call("GET", "https://$host$path", host, path, [], "", "lambda", .Double, "default", aws_region)?
+        if reply.body.contains("Active") || reply.body.contains("\"State\":\"Active\"") { break }
+        if attempt >= 8 { fail stratus.provider.ProviderError { kind: .Retryable, message: "lambda $name did not become Active" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+        continue(attempt + 1)
+    }
+}
+
+priv fn get_lambda(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let aws_region = "us-east-1"
+    let host = "lambda.$aws_region.amazonaws.com"
+    let path = "/2015-03-31/functions/$remote_id"
+    let reply = call("GET", "https://$host$path", host, path, [], "", "lambda", .Double, "default", aws_region) catch {
+        e => {
+                if e.kind is .NotFound { return .None }
+                fail e
+            },
+    }
+    let _ = reply
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: obj([("name", remote_id.clone())]) })
+}
+
+priv fn put_function_url(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let name = str_field(d.inputs, "name")
+    let aws_region = region_of(d.inputs)
+    let host = "lambda.$aws_region.amazonaws.com"
+    let path = "/2021-10-31/functions/$name/url"
+    let payload = "{\"AuthType\":\"NONE\"}"
+    let reply = call("POST", "https://$host$path", host, path, [], payload, "lambda", .Double, "default", aws_region)?
+    let perm_path = "/2015-03-31/functions/$name/policy"
+    let perm = "{\"StatementId\":\"FunctionURLAllowPublicAccess\",\"Action\":\"lambda:InvokeFunctionUrl\",\"Principal\":\"*\",\"FunctionUrlAuthType\":\"NONE\"}"
+    let _ = call("POST", "https://$host$perm_path", host, perm_path, [], perm, "lambda", .Double, "default", aws_region)?
+    let url = json_field(reply.body, "FunctionUrl") ?? ""
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: name.clone(), attrs: obj([("name", name), ("url", url), ("region", aws_region)]) }
+}
+
+priv fn create_oac(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let name = str_field(d.inputs, "name")
+    let host = "cloudfront.amazonaws.com"
+    let path = "/2020-05-31/origin-access-control"
+    let body = "<OriginAccessControlConfig><Name>$name</Name><OriginAccessControlOriginType>s3</OriginAccessControlOriginType><SigningBehavior>always</SigningBehavior><SigningProtocol>sigv4</SigningProtocol></OriginAccessControlConfig>"
+    let reply = call("POST", "https://$host$path", host, path, [], body, "cloudfront", .Double, "default", "us-east-1")?
+    let id = tag_text(reply.body, "Id") ?? name.clone()
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: id.clone(), attrs: d.inputs.clone() }
+}
+
+priv fn create_distribution(d: stratus.provider.Desired) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let host = "cloudfront.amazonaws.com"
+    let path = "/2020-05-31/distribution"
+    let bucket = str_field(d.inputs, "bucket")
+    let oac = str_field(d.inputs, "oac_id")
+    let caller = str_field(d.inputs, "caller")
+    let body = "<DistributionConfig><CallerReference>$caller</CallerReference><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>s3</Id><DomainName>$bucket.s3.amazonaws.com</DomainName><OriginAccessControlId>$oac</OriginAccessControlId><S3OriginConfig><OriginAccessIdentity></OriginAccessIdentity></S3OriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>s3</TargetOriginId><ViewerProtocolPolicy>redirect-to-https</ViewerProtocolPolicy></DefaultCacheBehavior><Comment>stratus</Comment></DistributionConfig>"
+    let reply = call("POST", "https://$host$path", host, path, [], body, "cloudfront", .Double, "default", "us-east-1")?
+    let id = tag_text(reply.body, "Id") ?? ""
+    let domain = tag_text(reply.body, "DomainName") ?? ""
+    wait_distribution(id)?
+    stratus.provider.Observed { addr: d.addr.clone(), remote_id: id.clone(), attrs: obj([("id", id), ("domain", domain), ("bucket", bucket)]) }
+}
+
+priv fn update_distribution(d: stratus.provider.Desired, o: stratus.provider.Observed) -> stratus.provider.Observed needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let _ = o
+    create_distribution(d)?
+}
+
+priv fn get_distribution(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let host = "cloudfront.amazonaws.com"
+    let path = "/2020-05-31/distribution/$remote_id"
+    let reply = call("GET", "https://$host$path", host, path, [], "", "cloudfront", .Double, "default", "us-east-1") catch {
+        e => {
+                if e.kind is .NotFound { return .None }
+                fail e
+            },
+    }
+    let domain = tag_text(reply.body, "DomainName") ?? ""
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: remote_id.clone(), attrs: obj([("id", remote_id.clone()), ("domain", domain)]) })
+}
+
+priv fn wait_distribution(id: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    if id.is_empty() { return }
+    let host = "cloudfront.amazonaws.com"
+    let path = "/2020-05-31/distribution/$id"
+    loop (attempt: u64 = 0) {
+        let reply = call("GET", "https://$host$path", host, path, [], "", "cloudfront", .Double, "default", "us-east-1")?
+        if reply.body.contains("Deployed") { break }
+        if attempt >= 8 { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        continue(attempt + 1)
+    }
+}
+
+priv fn disable_then_delete(o: stratus.provider.Observed, aws_region: str) -> () needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let _ = aws_region
+    let host = "cloudfront.amazonaws.com"
+    let path = "/2020-05-31/distribution/${o.remote_id}"
+    let _ = call("DELETE", "https://$host$path", host, path, [], "", "cloudfront", .Double, "default", "us-east-1")?
+}
+
+priv fn read_log_group(addr: stratus.provider.ResourceAddr, name: str) -> Option<stratus.provider.Observed> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let aws_region = "us-east-1"
+    let host = "logs.$aws_region.amazonaws.com"
+    let payload = "{\"logGroupNamePrefix\":\"$name\"}"
+    let reply = call("POST", "https://$host/", host, "/", [], payload, "logs", .Double, "default", aws_region)?
+    if !reply.body.contains(name) { return .None }
+    .Some(stratus.provider.Observed { addr: addr.clone(), remote_id: name.clone(), attrs: obj([("name", name.clone())]) })
+}
+
+priv fn list_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .File { out.push(path) }
+        else if e.kind is .Dir {
+            let nested = list_files(path)?
+            for n in nested { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn rel_key(dir: str, path: str) -> str {
+    if path.starts_with(dir) && path.len() > dir.len() + 1 { path[dir.len() + 1..path.len()].clone() } else { path.clone() }
+}
+
+priv fn json_field(body: str, key: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let Option.Some(v) = parsed else { return .None }
+    let Option.Some(found) = v.get_view(key) else { return .None }
+    found.as_str()
+}

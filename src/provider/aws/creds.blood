@@ -1,0 +1,76 @@
+namespace stratus.provider.aws
+
+@derive(std.Show)
+pub struct Loaded {
+    pub credentials: s3.sigv4.Credentials,
+    pub r#region: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CredError {
+    pub message: str,
+}
+
+/// Load static keys and an optional session token. Env wins, then the shared files.
+pub fn load(profile: str, fallback_aws_region: str) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { CredError } {
+    let key = std.sys.Env.var("AWS_ACCESS_KEY_ID")
+    let secret = std.sys.Env.var("AWS_SECRET_ACCESS_KEY")
+    if key is .Some(k) && secret is .Some(s) && !k.is_empty() && !s.is_empty() {
+        let token = std.sys.Env.var("AWS_SESSION_TOKEN")
+        let aws_region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? fallback_aws_region
+        return Loaded {
+            credentials: s3.sigv4.Credentials {
+                access_key_id: k.clone(),
+                secret_access_key: std.Redacted.new(s.clone()),
+                session_token: token_of(token),
+            },
+            r#region: aws_region.clone(),
+        }
+    }
+    load_shared(profile, fallback_aws_region)?
+}
+
+priv fn token_of(token: Option<str>) -> Option<std.Redacted<str>> {
+    match token {
+        .Some(t) if !t.is_empty() => .Some(std.Redacted.new(t.clone())),
+        _ => .None,
+    }
+}
+
+priv fn load_shared(profile: str, fallback_aws_region: str) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { CredError } {
+    let Option.Some(home) = std.sys.home_dir() else { fail CredError { message: "no AWS credentials in the environment or home directory" } }
+    let path = std.path.join(std.path.join(home, ".aws"), "credentials")
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail CredError { message: "could not read shared AWS credentials" } }
+    let section = if profile.is_empty() { "default" } else { profile.clone() }
+    let key = ini_get(text, section, "aws_access_key_id")
+    let secret = ini_get(text, section, "aws_secret_access_key")
+    let Option.Some(k) = key else { fail CredError { message: "shared credentials are missing aws_access_key_id" } }
+    let Option.Some(s) = secret else { fail CredError { message: "shared credentials are missing aws_secret_access_key" } }
+    let token = ini_get(text, section, "aws_session_token")
+    let aws_region = ini_get(text, section, "region") ?? fallback_aws_region
+    Loaded {
+        credentials: s3.sigv4.Credentials {
+            access_key_id: k.clone(),
+            secret_access_key: std.Redacted.new(s.clone()),
+            session_token: token_of(token),
+        },
+        r#region: aws_region.clone(),
+    }
+}
+
+priv fn ini_get(text: str, section: str, key: str) -> Option<str> {
+    let want = "[$section]"
+    let active = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") {
+            active = trimmed == want
+        } else if active {
+            let parts = trimmed.split("=")
+            if parts.len() >= 2 && parts[0].trim() == key {
+                return .Some(parts[1].trim().clone())
+            }
+        }
+    }
+    .None
+}

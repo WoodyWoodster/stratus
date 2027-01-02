@@ -49,6 +49,13 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 - `s3.sigv4` accepts `service_name` other than `s3` (verified with `lambda` and `iam`) and session tokens.
 - `crypto.awslc` layers can only be provided from `main` or a test, and the provide must sit in `main` itself. Nested `provide` inside `cli.run_as` is refused.
 
+## AWS provider
+
+- Credentials: env keys first, then `~/.aws/credentials` for the chosen profile. SSO and `credential_process` stay out of v0.
+- REST calls are signed with `s3.sigv4` and sent through `http.Client`. Tests use `http.Client.Stub`.
+- Lambda function URLs default to public `NONE` auth.
+- `http.Client.Host` already provides `std.sys.Host`, so `main` does not provide Host a second time.
+
 ## M2 provider wiring
 
 Until M3/M4 land real AWS and Cloudflare layers, the CLI provides `Provider.Memory`, an in-process fake backed by the local SQLite file. Engine tests use the same layer with `sql.sqlite.Memory`. Layer `let` bindings in Blood 0.0.30 are immutable, so the fake cannot keep a mutable `Map` in layer state.

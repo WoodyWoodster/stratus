@@ -1,0 +1,89 @@
+namespace stratus.provider.aws
+
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Sign and send one AWS request. `service` is the SigV4 service name.
+pub fn call(
+    method: str,
+    url: str,
+    host: str,
+    path: str,
+    query: Vec<(str, str)>,
+    body: str,
+    service: str,
+    encoding: s3.sigv4.PathEncoding,
+    profile: str,
+    fallback_region: str,
+) -> Reply needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { stratus.provider.ProviderError } {
+    let loaded = load(profile, fallback_region) catch { CredError { message } => fail stratus.provider.ProviderError { kind: .Auth, message: message.clone() } }
+    let payload = s3.sigv4.hash_payload(body)
+    let signed = s3.sigv4.sign(
+        loaded.credentials,
+        s3.sigv4.Scope { region_name: loaded.r#region.clone(), service_name: service.clone() },
+        s3.sigv4.SignInput {
+            method: method.clone(),
+            path: path.clone(),
+            query: query.clone(),
+            headers: [("host", host.clone())],
+            payload,
+            timestamp: std.sys.Clock.wall(),
+        },
+        encoding,
+    ) catch { e => fail stratus.provider.ProviderError { kind: .Invalid, message: e.message.clone() } }
+
+    let req = request_for(method, url, body)
+    let req = add_header(req, "host", host)?
+    let req = add_header(req, "x-amz-date", signed.amz_date)?
+    let req = add_header(req, "x-amz-content-sha256", signed.content_sha256)?
+    let req = add_header(req, "authorization", signed.authorization)?
+    let req = if signed.security_token is .Some(tok) {
+        add_header(req, "x-amz-security-token", tok.expose())?
+    } else { req }
+
+    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "aws transport error" } }
+    let text = resp.text() catch { e => "<unreadable body: $e>" }
+    if resp.status >= 200 && resp.status <= 299 {
+        return Reply { status: resp.status, body: text }
+    }
+    fail classify(resp.status, text, resp.retry_after_secs())
+}
+
+pub fn classify(status: u16, body: str, retry_after: Option<u64>) -> stratus.provider.ProviderError {
+    let code = tag_text(body, "Code") ?? ""
+    let message = tag_text(body, "Message") ?? body.clone()
+    let kind = if status == 401 || status == 403 || code == "InvalidClientTokenId" || code == "UnrecognizedClientException" || code == "AccessDenied" {
+        stratus.provider.ErrorKind.Auth
+    } else if status == 404 || code == "NoSuchBucket" || code == "NoSuchKey" || code == "ResourceNotFoundException" {
+        stratus.provider.ErrorKind.NotFound
+    } else if status == 409 || code == "BucketAlreadyOwnedByYou" || code == "ResourceConflictException" {
+        stratus.provider.ErrorKind.Conflict
+    } else if status == 429 || status >= 500 || code == "Throttling" || code == "ThrottlingException" || code == "RequestLimitExceeded" || code == "SlowDown" {
+        stratus.provider.ErrorKind.Retryable
+    } else if status == 400 {
+        stratus.provider.ErrorKind.Invalid
+    } else {
+        stratus.provider.ErrorKind.Fatal
+    }
+    let retry_after_ms = match retry_after {
+        .Some(secs) => Option.Some<u64>(secs * 1000),
+        .None => Option.None<u64>,
+    }
+    stratus.provider.ProviderError { kind, message: "$status $code $message", retry_after_ms }
+}
+
+priv fn request_for(method: str, url: str, body: str) -> http.ClientRequest {
+    let req = if method == "GET" { http.ClientRequest.get(url) }
+    else if method == "PUT" { http.ClientRequest.put(url) }
+    else if method == "POST" { http.ClientRequest.post(url) }
+    else if method == "DELETE" { http.ClientRequest.delete(url) }
+    else if method == "HEAD" { http.ClientRequest.head(url) }
+    else { http.ClientRequest.new(http.Method.Post, url) }
+    if body.is_empty() { req } else { req.with_text_body(body.clone()) }
+}
+
+priv fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { stratus.provider.ProviderError } {
+    try { req.with_header(name, value)? } catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid header $name" } }
+}
