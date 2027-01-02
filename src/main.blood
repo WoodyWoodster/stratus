@@ -82,9 +82,9 @@ priv fn run_plan(json: bool, config_path: str, refresh: bool) -> u8 needs { std.
 priv fn run_deploy(json: bool, config_path: str, rollback: bool, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sql.Db, stratus.provider.Provider } {
     if dry_run { return run_plan(json, config_path, false) }
     let planned = plan_now(config_path, false)
-    let Option.Some(pair) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
-    let plan = pair.1
-    let applied: Option<()> = try stratus.engine.apply(plan.clone(), [], rollback)
+    let Option.Some(triple) = planned else { return fail_cmd(json, stratus.cli.USAGE, "could not plan $config_path") }
+    let plan = triple.1
+    let applied: Option<()> = try stratus.engine.apply(plan.clone(), triple.2, rollback)
     if applied is .None { return fail_cmd(json, stratus.cli.ROLLBACK_OK, "apply failed") }
     if json { write_encoded(plan) } else {
         try {
@@ -127,7 +127,7 @@ priv fn run_destroy(json: bool, config_path: str, yes: bool) -> u8 needs { std.s
     }
 }
 
-priv fn run_state(json: bool, config_path: str, cmd: stratus.cli.StateCmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, sql.Db, http.Client, crypto.Crypto } {
+priv fn run_state(json: bool, config_path: str, cmd: stratus.cli.StateCmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, sql.Db, http.Client, crypto.Crypto, stratus.provider.Provider } {
     let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
     let Option.Some(cfg) = cfg_opt else { return fail_cmd(json, stratus.cli.USAGE, "could not load $config_path") }
     let Option.Some(bucket) = cfg.state.bucket else { return fail_cmd(json, stratus.cli.USAGE, "state.bucket is required for remote state") }
@@ -144,8 +144,44 @@ priv fn run_state(json: bool, config_path: str, cmd: stratus.cli.StateCmd) -> u8
     let lock_key = stratus.state.object_key(cfg.state.prefix, cfg.app.name, cfg.app.stage, "lock.json")
     match cmd {
         .Bootstrap { backend } => {
-            let _ = backend
-            ok_state(json, "bootstrapped $bucket")
+            if backend == "r2" {
+                // Create the R2 state bucket if it is missing and record it in state with
+                // ownership tags so `stratus destroy` removes it.
+                let addr = stratus.provider.ResourceAddr { provider: "cloudflare", type_name: "cloudflare.r2.bucket", name: "state" }
+                let inputs = stratus.provider.aws.obj([
+                    ("name", bucket.clone()),
+                    ("account_env", cfg.cloudflare.account_id_env.clone()),
+                    ("stratus:managed-by", "stratus"),
+                    ("stratus:app", cfg.app.name.clone()),
+                    ("stratus:stage", cfg.app.stage.clone()),
+                ])
+                let existing = try stratus.provider.Provider.read(addr.clone(), bucket.clone())
+                let present = match existing {
+                    .Ok(.Some(_)) => true,
+                    .Ok(.None) => false,
+                    .Err(_) => false,
+                }
+                if !present {
+                    let d = stratus.provider.Desired { addr: addr.clone(), inputs: inputs.clone(), depends_on: [] }
+                    let created = try stratus.provider.Provider.create(d)
+                    if created is .Err(_) { return fail_cmd(json, stratus.cli.CLOUD, "could not create R2 bucket $bucket") }
+                }
+                let saved = try stratus.state.put_resource(stratus.state.ResourceRow {
+                    addr: stratus.provider.ResourceAddr.text(addr),
+                    provider: "cloudflare",
+                    type_name: "cloudflare.r2.bucket",
+                    remote_id: bucket.clone(),
+                    inputs_json: inputs.encode(),
+                    attrs_json: inputs.encode(),
+                    status: "done",
+                    updated_at: "1970-01-01T00:00:00Z",
+                })
+                if saved is .Err(_) { return fail_cmd(json, stratus.cli.GENERIC, "could not record R2 bucket in state") }
+                ok_state(json, "bootstrapped $bucket")
+            } else {
+                let _ = backend
+                ok_state(json, "bootstrapped $bucket")
+            }
         },
         .Pull => {
             let pulled = try stratus.state.pull(host, aws_region, state_key)
@@ -194,7 +230,7 @@ priv fn ok_state(json: bool, message: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn plan_now(config_path: str, refresh: bool) -> Option<(stratus.model.Config, stratus.engine.Plan)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
+priv fn plan_now(config_path: str, refresh: bool) -> Option<(stratus.model.Config, stratus.engine.Plan, Vec<stratus.provider.Desired>)> needs { std.sys.Fs, sql.Db, stratus.provider.Provider } {
     let cfg_opt: Option<stratus.model.Config> = try stratus.config.load(config_path)
     let Option.Some(cfg) = cfg_opt else { return .None }
     let desired = if cfg.app.default_cloud is .Aws { stratus.expand.aws(cfg) } else { stratus.expand.cloudflare(cfg) }
@@ -203,7 +239,7 @@ priv fn plan_now(config_path: str, refresh: bool) -> Option<(stratus.model.Confi
     let Option.Some(rows) = rows_opt else { return .None }
     let plan_opt: Option<stratus.engine.Plan> = try stratus.engine.plan(cfg.app.name, cfg.app.stage, stratus.model.Cloud.name(cfg.app.default_cloud), desired, rows, refresh)
     let Option.Some(plan) = plan_opt else { return .None }
-    .Some((cfg, plan))
+    .Some((cfg, plan, desired))
 }
 
 priv fn run_status(json: bool, config_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } {

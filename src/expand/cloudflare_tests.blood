@@ -5,7 +5,10 @@ test "cloudflare static site expands to a worker and workers.dev subdomain" {
         app: stratus.model.App { name: "shop", kind: .Some(.StaticSite), default_cloud: .Cloudflare, stage: "prod" },
         build: stratus.model.Build { output: .Some("dist") },
     }
-    let nodes = cloudflare(cfg)
+    let nodes: Vec<stratus.provider.Desired> = []
+    provide { std.sys.MemFs } {
+        nodes = cloudflare(cfg)
+    }
     assert nodes.len() == 2
     assert nodes[0].addr.type_name == "cloudflare.worker"
     assert nodes[1].addr.type_name == "cloudflare.worker_subdomain"

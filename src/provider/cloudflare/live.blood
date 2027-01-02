@@ -68,13 +68,13 @@ priv fn put_worker(d: stratus.provider.Desired) -> stratus.provider.Observed nee
     } else {
         "{\"main_module\":\"index.js\",\"compatibility_date\":\"2024-01-01\",\"assets\":{\"jwt\":\"$jwt\"}}"
     }
-    let source = worker_source(d)
+    let source = worker_source(d)?
     let body = multipart(metadata, source)
     let req = http.ClientRequest.put("https://api.cloudflare.com/client/v4$path")
     let req = req.with_bearer(tok) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid token" } }
     let req = req.with_header("content-type", "multipart/form-data; boundary=stratus") catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid multipart header" } }
     let req = req.with_text_body(body)
-    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error" } }
+    let resp = http.Client.execute(req) catch { e => fail stratus.provider.ProviderError { kind: .Retryable, message: "cloudflare transport error: $e" } }
     let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable worker response: $e" } }
     if resp.status < 200 || resp.status > 299 || !envelope_ok(text) {
         fail stratus.provider.ProviderError { kind: .Invalid, message: envelope_error(text) }
@@ -126,7 +126,7 @@ priv fn upload_buckets(account: str, files: Vec<str>, dir: str, jwt: str) -> str
     let req = req.with_bearer(jwt) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid upload jwt" } }
     let req = req.with_header("content-type", "multipart/form-data; boundary=stratus") catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "invalid multipart header" } }
     let req = req.with_bytes_body(parts.into_vec())
-    let resp = http.Client.execute(req) catch { _ => fail stratus.provider.ProviderError { kind: .Retryable, message: "asset upload transport error" } }
+    let resp = http.Client.execute(req) catch { e => fail stratus.provider.ProviderError { kind: .Retryable, message: "asset upload transport error: $e" } }
     let text = resp.text() catch { e => fail stratus.provider.ProviderError { kind: .Fatal, message: "unreadable asset upload: $e" } }
     let done = result_str(text, "jwt") ?? ""
     if done.is_empty() { fail stratus.provider.ProviderError { kind: .Fatal, message: "asset upload returned no completion jwt" } }
@@ -163,7 +163,7 @@ priv fn read_one(addr: stratus.provider.ResourceAddr, remote_id: str) -> Option<
     let tok = token()?
     let account = account_id("CLOUDFLARE_ACCOUNT_ID")?
     let path = if addr.type_name == "cloudflare.worker" || addr.type_name == "cloudflare.worker_subdomain" {
-        "/accounts/$account/workers/scripts/$remote_id"
+        "/accounts/$account/workers/scripts/$remote_id/settings"
     } else if addr.type_name == "cloudflare.r2.bucket" {
         "/accounts/$account/r2/buckets/$remote_id"
     } else {
@@ -183,23 +183,32 @@ priv fn delete_one(o: stratus.provider.Observed) -> () needs { http.Client, std.
     let tok = token()?
     let account = account_id("CLOUDFLARE_ACCOUNT_ID")?
     let t = o.addr.type_name
+    // Deleting the script also removes its workers.dev subdomain, so the second delete of the
+    // same script finds it already gone. A 404 on delete means the resource is gone: success.
     if t == "cloudflare.worker" || t == "cloudflare.worker_subdomain" {
-        let _ = call("DELETE", "/accounts/$account/workers/scripts/${o.remote_id}", "", tok)?
+        match (try call("DELETE", "/accounts/$account/workers/scripts/${o.remote_id}", "", tok)) {
+            .Ok(_) => {},
+            .Err(e) => { if !(e.kind is .NotFound) { fail e } },
+        }
     } else if t == "cloudflare.r2.bucket" {
-        let _ = call("DELETE", "/accounts/$account/r2/buckets/${o.remote_id}", "", tok)?
+        match (try call("DELETE", "/accounts/$account/r2/buckets/${o.remote_id}", "", tok)) {
+            .Ok(_) => {},
+            .Err(e) => { if !(e.kind is .NotFound) { fail e } },
+        }
     } else if t == "cloudflare.dns.record" {
         let zone = stratus.provider.aws.str_field(o.attrs, "zone_id")
         let _ = call("DELETE", "/zones/$zone/dns_records/${o.remote_id}", "", tok)?
     }
 }
 
-priv fn worker_source(d: stratus.provider.Desired) -> str {
+/// Worker module source. A function app uploads its entry file; a static site gets a
+/// pass-through module, and Cloudflare serves the uploaded assets ahead of it.
+priv fn worker_source(d: stratus.provider.Desired) -> str needs { std.sys.Fs } fails { stratus.provider.ProviderError } {
     let entry = stratus.provider.aws.str_field(d.inputs, "entry")
     if entry.is_empty() {
-        "export default { async fetch() { return new Response(\"ok\") } }\n"
-    } else {
-        "export default { async fetch() { return new Response(\"ok\") } }\n"
+        return "export default { async fetch() { return new Response(\"ok\") } }\n"
     }
+    std.sys.Fs.read_text(entry) catch { _ => fail stratus.provider.ProviderError { kind: .Invalid, message: "could not read function entry $entry" } }
 }
 
 priv fn multipart(metadata: str, source: str) -> str {

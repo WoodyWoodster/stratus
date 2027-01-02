@@ -69,8 +69,20 @@ pub fn plan(
         let (action, reason) = match observed {
             .None => ("create", "not in state"),
             .Some(o) => {
-                let change = stratus.provider.Provider.diff(d, o)
-                (stratus.provider.Change.action(change), reason_for(change))
+                if refresh && d.addr.provider == "cloudflare" {
+                    // A live Cloudflare read confirms existence only. Compare desired inputs
+                    // with the last-applied inputs in state instead.
+                    match stored {
+                        .Some(row) => {
+                            let change = stratus.provider.Provider.diff(d, row_to_observed(row, d.addr))
+                            (stratus.provider.Change.action(change), reason_for(change))
+                        },
+                        .None => ("create", "not in state"),
+                    }
+                } else {
+                    let change = stratus.provider.Provider.diff(d, o)
+                    (stratus.provider.Change.action(change), reason_for(change))
+                }
             },
         }
         bump_summary(mut summary, action)
