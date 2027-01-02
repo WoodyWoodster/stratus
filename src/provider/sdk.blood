@@ -1,0 +1,81 @@
+namespace stratus.provider
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ResourceAddr {
+    pub provider: str,
+    pub type_name: str,
+    pub name: str,
+}
+
+pub fn ResourceAddr.text(a: ResourceAddr) -> str {
+    "${a.provider}.${a.type_name}.${a.name}"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Desired {
+    pub addr: ResourceAddr,
+    pub inputs: std.json.Value,
+    pub depends_on: Vec<ResourceAddr> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Observed {
+    pub addr: ResourceAddr,
+    pub remote_id: str,
+    pub attrs: std.json.Value,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum Change {
+    Create,
+    Update { fields: Vec<str> },
+    Replace { fields: Vec<str> },
+    Delete,
+    Noop,
+}
+
+pub fn Change.action(c: Change) -> str {
+    match c {
+        .Create => "create",
+        .Update { .. } => "update",
+        .Replace { .. } => "replace",
+        .Delete => "delete",
+        .Noop => "noop",
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Diagnostic {
+    pub addr: str,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorKind {
+    Retryable,
+    Conflict,
+    NotFound,
+    Auth,
+    Invalid,
+    Fatal,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProviderError {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub retry_after_ms: Option<u64> = .None,
+}
+
+/// Cloud plug-in. HTTP belongs on the layer (`needs { http.Client }`), not on these ops:
+/// Blood 0.0.30 does not allow `needs` on a service method.
+pub service Provider {
+    fn name() -> str;
+    fn resource_types() -> Vec<str>;
+    fn validate(d: Desired) -> Vec<Diagnostic>;
+    fn read(addr: ResourceAddr, remote_id: str) -> Option<Observed> fails { ProviderError };
+    fn diff(d: Desired, o: Observed) -> Change;
+    fn create(d: Desired) -> Observed fails { ProviderError };
+    fn update(d: Desired, o: Observed) -> Observed fails { ProviderError };
+    fn delete(o: Observed) -> () fails { ProviderError };
+}

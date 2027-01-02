@@ -1,0 +1,149 @@
+namespace stratus.provider
+
+/// In-memory provider backed by the current `sql.Db` (use `sql.sqlite.Memory` in tests).
+pub fn install_memory() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS fake_resources (
+  addr TEXT PRIMARY KEY,
+  remote_id TEXT NOT NULL,
+  attrs_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fake_ctrl (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+""")?
+}
+
+pub fn set_fail_fatal(name: str) -> () needs { sql.Db } fails { sql.Error } {
+    set_fail_create(name, 0)?
+    let _ = sql.exec(
+        "INSERT INTO fake_ctrl(key, value) VALUES('fail_fatal', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )?
+}
+
+pub fn set_fail_create(name: str, retry_times: u64) -> () needs { sql.Db } fails { sql.Error } {
+    install_memory()?
+    let _ = sql.exec(
+        "INSERT INTO fake_ctrl(key, value) VALUES('fail_create', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [sql.text(name)],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO fake_ctrl(key, value) VALUES('fail_times', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [sql.text("$retry_times")],
+    )?
+}
+
+@derive(sql.Row)
+priv struct FakeRow {
+    addr: str,
+    remote_id: str,
+    attrs_json: str,
+}
+
+@derive(sql.Row)
+priv struct CtrlRow {
+    key: str,
+    value: str,
+}
+
+pub layer Provider.Memory: Provider needs { sql.Db } {
+    fn name() -> str { "memory" }
+
+    fn resource_types() -> Vec<str> { ["memory.bucket", "memory.object"] }
+
+    fn validate(d: Desired) -> Vec<Diagnostic> {
+        if d.addr.name.is_empty() {
+            [Diagnostic { addr: ResourceAddr.text(d.addr), message: "name is empty" }]
+        } else {
+            []
+        }
+    }
+
+    fn read(addr: ResourceAddr, remote_id: str) -> Option<Observed> fails { ProviderError } {
+        let key = ResourceAddr.text(addr)
+        let row = try {
+            sql.query_opt<FakeRow>("SELECT addr, remote_id, attrs_json FROM fake_resources WHERE addr = ?", [sql.text(key)])?
+        } catch { _ => fail ProviderError { kind: .Fatal, message: "fake read failed" } }
+        let Option.Some(found) = row else { return .None }
+        if found.remote_id != remote_id && !remote_id.is_empty() { return .None }
+        .Some(Observed { addr: addr.clone(), remote_id: found.remote_id, attrs: parse_attrs(found.attrs_json) })
+    }
+
+    fn diff(d: Desired, o: Observed) -> Change {
+        if d.inputs == o.attrs { .Noop } else { .Update { fields: ["attrs"] } }
+    }
+
+    fn create(d: Desired) -> Observed fails { ProviderError } {
+        maybe_fail(d.addr.name)?
+        let observed = Observed {
+            addr: d.addr.clone(),
+            remote_id: "mem-${d.addr.name}",
+            attrs: d.inputs.clone(),
+        }
+        write_row(observed.clone())?
+        observed
+    }
+
+    fn update(d: Desired, o: Observed) -> Observed fails { ProviderError } {
+        let observed = Observed { addr: d.addr.clone(), remote_id: o.remote_id.clone(), attrs: d.inputs.clone() }
+        write_row(observed.clone())?
+        observed
+    }
+
+    fn delete(o: Observed) -> () fails { ProviderError } {
+        try {
+            let _ = sql.exec("DELETE FROM fake_resources WHERE addr = ?", [sql.text(ResourceAddr.text(o.addr))])?
+        } catch { _ => fail ProviderError { kind: .Fatal, message: "fake delete failed" } }
+    }
+}
+
+priv fn write_row(observed: Observed) -> () needs { sql.Db } fails { ProviderError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO fake_resources(addr, remote_id, attrs_json) VALUES(?, ?, ?) ON CONFLICT(addr) DO UPDATE SET remote_id = excluded.remote_id, attrs_json = excluded.attrs_json",
+            [sql.text(ResourceAddr.text(observed.addr)), sql.text(observed.remote_id), sql.text(observed.attrs.encode())],
+        )?
+    } catch { _ => fail ProviderError { kind: .Fatal, message: "fake write failed" } }
+}
+
+priv fn maybe_fail(name: str) -> () needs { sql.Db } fails { ProviderError } {
+    let target = ctrl("fail_create")?
+    if target is .Some(want) && want == name {
+        let times_text = ctrl("fail_times")? ?? "0"
+        let times = std.num.parse_u64(times_text) ?? 0
+        if times > 0 {
+            set_ctrl("fail_times", "${times - 1}")?
+            fail ProviderError { kind: .Retryable, message: "temporary create failure" }
+        }
+        let fatal = ctrl("fail_fatal")?
+        if fatal is .Some(flag) && flag == "1" {
+            fail ProviderError { kind: .Fatal, message: "create failed for $name" }
+        }
+    }
+}
+
+priv fn ctrl(key: str) -> Option<str> needs { sql.Db } fails { ProviderError } {
+    let row = try {
+        sql.query_opt<CtrlRow>("SELECT key, value FROM fake_ctrl WHERE key = ?", [sql.text(key)])?
+    } catch { _ => fail ProviderError { kind: .Fatal, message: "fake ctrl read failed" } }
+    match row {
+        .Some(r) => .Some(r.value),
+        .None => .None,
+    }
+}
+
+priv fn set_ctrl(key: str, value: str) -> () needs { sql.Db } fails { ProviderError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO fake_ctrl(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [sql.text(key), sql.text(value)],
+        )?
+    } catch { _ => fail ProviderError { kind: .Fatal, message: "fake ctrl write failed" } }
+}
+
+priv fn parse_attrs(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    parsed ?? .Null
+}

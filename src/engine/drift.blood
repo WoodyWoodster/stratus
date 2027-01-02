@@ -1,0 +1,48 @@
+namespace stratus.engine
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DriftItem {
+    pub addr: str,
+    pub status: str,
+    pub fields: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DriftReport {
+    pub items: Vec<DriftItem>,
+    pub drifted: bool,
+}
+
+/// Compare live provider reads with state.
+pub fn drift(state: Vec<stratus.state.ResourceRow>) -> DriftReport needs { stratus.provider.Provider } fails { stratus.provider.ProviderError } {
+    let items: Vec<DriftItem> = []
+    let drifted = false
+    for row in state {
+        let addr = stratus.provider.ResourceAddr {
+            provider: row.provider.clone(),
+            type_name: row.type_name.clone(),
+            name: drift_last_seg(row.addr),
+        }
+        let live = stratus.provider.Provider.read(addr, row.remote_id)?
+        match live {
+            .None => {
+                drifted = true
+                items.push(DriftItem { addr: row.addr.clone(), status: "missing" })
+            },
+            .Some(o) => {
+                if o.attrs.encode() != row.attrs_json {
+                    drifted = true
+                    items.push(DriftItem { addr: row.addr.clone(), status: "changed", fields: ["attrs"] })
+                } else {
+                    items.push(DriftItem { addr: row.addr.clone(), status: "ok" })
+                }
+            },
+        }
+    }
+    DriftReport { items, drifted }
+}
+
+priv fn drift_last_seg(addr: str) -> str {
+    let parts = addr.split(".")
+    if parts.len() == 0 { addr.clone() } else { parts[parts.len() - 1].clone() }
+}

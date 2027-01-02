@@ -24,6 +24,11 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 | Clock | `std.sys.Clock.now() -> u64` (monotonic ns) and `wall() -> Timestamp`. There is no `now_ns` on Clock (`std.perf.now_ns` exists separately). |
 | cwd | `std.sys.cwd()` needs `std.sys.FsSys`, not `std.sys.Fs`. Prefer relative paths and `std.sys.Fs.resolve`. |
 | `--version` | `cli.run_as(name, version, body)` prints the `version` string as given. Stratus passes `"0.0.0 (blood 0.0.30)"`. |
+| Provider service methods with `needs { http.Client }` | Blood 0.0.30 refuses `needs` on a service operation (`not_built_yet` / `unsupported_type`). `needs` belongs on the `layer`. The engine talks to `Provider`; AWS/Cloudflare layers declare `needs { http.Client }`. |
+| `region` as a field name | `region` is a Blood keyword. Config uses `r#region` for the AWS region field. |
+| Grant per target | Workspace grants are keyed by the last name in `via`. One grant per transitive package. `git.config` has `caps: []` and needs no grant. |
+| `let mut` | Removed in this Blood vintage. Locals are mutable until borrowed. |
+| `sql.Error` | Enum, not a struct. Catch names variants or binds the value. |
 
 ## Open questions (smallest defaults)
 
@@ -36,6 +41,10 @@ Checked against Blood 0.0.30 (`blood map --sig`, `blood show`, package READMEs):
 7. **Next.js server apps:** out of scope; detection reports unsupported.
 8. **Security review owner/timing:** launch gate remains; no reviewer assigned in this rewrite.
 9. **Vendor `s3.sigv4`?** Depend on the first-party package that moves with the Blood pin. Do not vendor.
+
+## M2 provider wiring
+
+Until M3/M4 land real AWS and Cloudflare layers, the CLI provides `Provider.Memory`, an in-process fake backed by the local SQLite file. Engine tests use the same layer with `sql.sqlite.Memory`. Layer `let` bindings in Blood 0.0.30 are immutable, so the fake cannot keep a mutable `Map` in layer state.
 
 ## Capability split
 

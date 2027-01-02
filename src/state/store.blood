@@ -14,6 +14,18 @@ pub struct LockRow {
     pub expires_at: str,
 }
 
+@derive(sql.Row, std.Eq, std.Show)
+pub struct ResourceRow {
+    pub addr: str,
+    pub provider: str,
+    pub type_name: str,
+    pub remote_id: str,
+    pub inputs_json: str,
+    pub attrs_json: str,
+    pub status: str,
+    pub updated_at: str,
+}
+
 @derive(sql.Row)
 pub struct EventRow {
     pub seq: i64,
@@ -128,6 +140,57 @@ pub fn break_lock(name: str) -> () needs { sql.Db } fails { Error } {
     try {
         let _ = sql.exec("DELETE FROM locks WHERE name = ?", [sql.text(name)])?
     } catch { _ => fail Error.Sql { message: "lock break failed" } }
+}
+
+pub fn put_resource(row: ResourceRow) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO resources(addr, provider, type_name, remote_id, inputs_json, attrs_json, status, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(addr) DO UPDATE SET provider = excluded.provider, type_name = excluded.type_name, remote_id = excluded.remote_id, inputs_json = excluded.inputs_json, attrs_json = excluded.attrs_json, status = excluded.status, updated_at = excluded.updated_at",
+            [sql.text(row.addr), sql.text(row.provider), sql.text(row.type_name), sql.text(row.remote_id), sql.text(row.inputs_json), sql.text(row.attrs_json), sql.text(row.status), sql.text(row.updated_at)],
+        )?
+    } catch { _ => fail Error.Sql { message: "resource write failed" } }
+}
+
+pub fn get_resource(addr: str) -> Option<ResourceRow> needs { sql.Db } fails { Error } {
+    try {
+        sql.query_opt<ResourceRow>(
+            "SELECT addr, provider, type_name, remote_id, inputs_json, attrs_json, status, updated_at FROM resources WHERE addr = ?",
+            [sql.text(addr)],
+        )?
+    } catch { _ => fail Error.Sql { message: "resource read failed" } }
+}
+
+pub fn list_resources() -> Vec<ResourceRow> needs { sql.Db } fails { Error } {
+    try {
+        sql.query_as<ResourceRow>(
+            "SELECT addr, provider, type_name, remote_id, inputs_json, attrs_json, status, updated_at FROM resources ORDER BY addr",
+            [],
+        )?
+    } catch { _ => fail Error.Sql { message: "resource list failed" } }
+}
+
+pub fn delete_resource(addr: str) -> () needs { sql.Db } fails { Error } {
+    try {
+        let _ = sql.exec("DELETE FROM resources WHERE addr = ?", [sql.text(addr)])?
+    } catch { _ => fail Error.Sql { message: "resource delete failed" } }
+}
+
+pub fn set_status(addr: str, status: str) -> () needs { sql.Db } fails { Error } {
+    let existing = get_resource(addr)?
+    if existing is .Some(row) {
+        put_resource(ResourceRow { status: status.clone(), ..row })?
+    } else {
+        put_resource(ResourceRow {
+            addr: addr.clone(),
+            provider: "",
+            type_name: "",
+            remote_id: "",
+            inputs_json: "{}",
+            attrs_json: "{}",
+            status: status.clone(),
+            updated_at: "1970-01-01T00:00:00Z",
+        })?
+    }
 }
 
 priv fn sql_opt(v: Option<str>) -> sql.Val {

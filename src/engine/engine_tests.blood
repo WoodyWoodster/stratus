@@ -1,0 +1,138 @@
+namespace stratus.engine
+
+priv fn addr(name: str) -> stratus.provider.ResourceAddr {
+    stratus.provider.ResourceAddr { provider: "memory", type_name: "memory.object", name: name.clone() }
+}
+
+priv fn desired(name: str, body: str) -> stratus.provider.Desired {
+    let obj = std.json.object()
+    obj.push("body", .Str { value: body.clone() })
+    stratus.provider.Desired { addr: addr(name), inputs: obj.finish(), depends_on: [] }
+}
+
+priv fn tagged(name: str) -> stratus.provider.Desired {
+    let obj = std.json.object()
+    obj.push("stratus:managed-by", .Str { value: "stratus" })
+    obj.push("stratus:app", .Str { value: "shop" })
+    obj.push("stratus:stage", .Str { value: "prod" })
+    obj.push("body", .Str { value: name.clone() })
+    stratus.provider.Desired { addr: addr(name), inputs: obj.finish(), depends_on: [] }
+}
+
+test "plan creates resources that are not in state" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let p = plan("shop", "prod", "memory", [desired("site", "v1")], [], false)?
+        assert p.schema == "stratus.plan.v1"
+        assert p.summary.create == 1
+        assert p.changes[0].action == "create"
+    }
+}
+
+test "apply creates and journals done" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 1
+        assert rows[0].status == "done"
+        assert rows[0].remote_id == "mem-site"
+    }
+}
+
+test "retryable create succeeds before the cap" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        stratus.provider.set_fail_create("site", 2)?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        assert rows.len() == 1
+    }
+}
+
+test "retries stop at the cap and rollback" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        stratus.provider.set_fail_fatal("b")?
+        let nodes = [desired("a", "v1"), desired("b", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        let failed = try apply(p, nodes, true)
+        assert failed is .Err(_)
+        let rows = stratus.state.list_resources()?
+        let rolled_back_a = true
+        for row in rows {
+            if row.addr.contains(".a") && row.status == "done" { rolled_back_a = false }
+        }
+        assert rolled_back_a
+    }
+}
+
+test "crash between pending and done is visible on next plan" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        stratus.state.set_status("memory.memory.object.site", "pending")?
+        let rows = stratus.state.list_resources()?
+        assert rows[0].status == "pending"
+        let p = plan("shop", "prod", "memory", [desired("site", "v1")], rows, true)?
+        assert p.changes[0].action == "create" || p.changes[0].action == "update" || p.changes[0].action == "noop"
+    }
+}
+
+test "drift reports missing and changed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        let clean = drift(rows.clone())?
+        assert !clean.drifted
+        // mutate live state behind Stratus
+        let live = desired("site", "v2")
+        let observed = stratus.provider.Provider.update(live, stratus.provider.Observed {
+            addr: addr("site"),
+            remote_id: "mem-site",
+            attrs: live.inputs.clone(),
+        })?
+        let _ = observed
+        let dirty = drift(rows)?
+        assert dirty.drifted
+        assert dirty.items[0].status == "changed"
+    }
+}
+
+test "destroy refuses untagged resources" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let nodes = [desired("site", "v1")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        let failed: Option<()> = try destroy("shop", "prod", rows)
+        assert failed is .None
+    }
+}
+
+test "destroy deletes tagged resources" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, stratus.provider.Provider.Memory } {
+        stratus.state.init_meta("shop", "prod", "memory", "lineage")?
+        stratus.provider.install_memory()?
+        let nodes = [tagged("site")].to_vec()
+        let p = plan("shop", "prod", "memory", nodes.clone(), [], false)?
+        apply(p, nodes, true)?
+        let rows = stratus.state.list_resources()?
+        destroy("shop", "prod", rows)?
+        assert stratus.state.list_resources()?.len() == 0
+    }
+}

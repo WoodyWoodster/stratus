@@ -1,0 +1,9 @@
+namespace stratus.provider
+
+test "fail controls install on a memory database" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        install_memory()?
+        set_fail_create("x", 1)?
+        set_fail_fatal("y")?
+    }
+}
