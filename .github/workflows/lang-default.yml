@@ -1,0 +1,25 @@
+# Vendored from WoodyWoodster/ered-factory@c7a8b7e1643055bad0eb8f41ca6db9238dd27794
+# exempt-mode: self-only eredhq/stratus
+# Do not edit the vendored files by hand. Regenerate with
+# tools/lang-default/vendor.sh from ered-factory.
+name: Blood language default
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lang-default:
+    name: Blood is the default language
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Blood is the default language
+        run: python3 .ered/lang-default/check.py . --exempt-file .ered/lang-default/exempt.txt
